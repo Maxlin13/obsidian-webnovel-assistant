@@ -6,9 +6,9 @@ import zhCNJson from './zh-CN.json';
  * 提供翻译函数 t() 和语言切换能力
  */
 
-export type Locale = 'zh-CN' | 'en';
+export type Locale = 'zh-CN' | 'en' | 'es';
 
-const SUPPORTED_LOCALES: readonly Locale[] = ['zh-CN', 'en'];
+const SUPPORTED_LOCALES: readonly Locale[] = ['zh-CN', 'en', 'es'];
 
 /** 类型守卫：校验 string 是否为合法 Locale */
 function isLocale(value: string): value is Locale {
@@ -72,6 +72,8 @@ export function hasTranslation(key: string): boolean {
 async function loadTranslations(locale: Locale): Promise<Record<string, string>> {
 	try {
 		switch (locale) {
+			case 'es':
+				return (await import('./es.json')).default;
 			case 'en':
 				return (await import('./en.json')).default;
 			case 'zh-CN':
@@ -92,6 +94,7 @@ function toSupportedLocale(lang: string | null | undefined): Locale | null {
 	const lower = lang.toLowerCase();
 	if (lower.startsWith('zh')) return 'zh-CN';
 	if (lower.startsWith('en')) return 'en';
+	if (lower.startsWith('es')) return 'es';
 	return null;
 }
 

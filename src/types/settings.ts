@@ -228,7 +228,7 @@ export interface ObsSettings {
  */
 export interface AccurateCountSettings {
 	/** 界面语言 */
-	language: 'zh-CN' | 'en' | 'auto';
+	language: 'zh-CN' | 'en' | 'es' | 'auto';
 	/** 字数统计方式 */
 	wordCountMethod: 'webnovel' | 'standard' | 'obsidian';
 	/** 默认目标字数 */

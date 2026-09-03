@@ -23,6 +23,12 @@ const FORESHADOWING_LABELS = {
 		status: 'Status',
 		recoveredAt: 'Resolved in',
 	},
+	'es': {
+		description: 'Descripción',
+		tags: 'Etiquetas',
+		status: 'Estado',
+		recoveredAt: 'Resuelto en',
+	},	
 } as const;
 
 // ==========================================
@@ -40,6 +46,12 @@ const FORESHADOWING_STATUS = {
 		partially_recovered: 'Staged Progress',
 		recovered: 'Resolved',
 		deprecated: 'Abandoned',
+	},
+	'es': {
+		pending: 'Sin resolver',
+		partially_recovered: 'Progreso parcial',
+		recovered: 'Resuelto',
+		deprecated: 'Abandonado',
 	},
 } as const;
 
@@ -97,6 +109,9 @@ const TIMELINE_LABELS = {
 	'en': {
 		type: 'Type',
 	},
+	'es': {
+		type: 'Tipo',
+	},
 } as const;
 
 // ==========================================
@@ -130,6 +145,19 @@ const TASK_LABELS = {
 		periodPrefix: 'Period ',
 		periodSuffix: '',
 	},
+	'es': {
+		platform: 'Nombre',
+		position: 'Detalles',
+		taskType: 'Tipo de tarea',
+		wordTarget: 'Objetivo de palabras',
+		startDate: 'Fecha de inicio',
+		endDate: 'Fecha de finalización',
+		startSnapshot: 'Palabras iniciales',
+		completedWords: 'Palabras completadas',
+		status: 'Estado',
+		periodPrefix: 'Período ',
+		periodSuffix: '',
+	},
 } as const;
 
 // ==========================================
@@ -144,6 +172,10 @@ const TASK_TYPE = {
 		wordCount: 'Word Count Task',
 		event: 'Event Task',
 	},
+	'es': {
+		wordCount: 'Tarea de palabras',
+		event: 'Tarea de evento',
+	},
 } as const;
 
 /** 限时任务类型双向解析映射 */
@@ -156,6 +188,8 @@ export const TASK_TYPE_MAP: Record<string, string> = {
 	'Event': 'event',
 	'字数任务': 'wordCount',
 	'事件任务': 'event',
+	'Tarea de palabras': 'wordCount',
+	'Tarea de evento': 'event',
 };
 
 // ==========================================
@@ -177,6 +211,13 @@ const TASK_STATUS = {
 		notStarted: 'Not Started',
 		abandoned: 'Abandoned',
 	},
+	'es': {
+		active: 'Activa',
+		completed: 'Completada',
+		incomplete: 'Incompleta',
+		notStarted: 'No iniciada',
+		abandoned: 'Abandonada',
+	},
 } as const;
 
 /** 限时任务状态双向解析映射 */
@@ -196,6 +237,11 @@ export const TASK_STATUS_MAP: Record<string, string> = {
 	'未完成': 'incomplete',
 	'未开始': 'notStarted',
 	'已放弃': 'abandoned',
+		'Activa': 'active',
+		'Completada': 'completed',
+		'Incompleta': 'incomplete',
+		'No iniciada': 'notStarted',
+		'Abandonada': 'abandoned',
 };
 
 // ==========================================
@@ -228,6 +274,16 @@ export const TASK_LABEL_MAP: Record<string, string> = {
 	'起始字数': 'startSnapshot',
 	'完成字数': 'completedWords',
 	'状态': 'status',
+	// Español
+	'Nombre': 'platform',
+	'Detalles': 'position',
+	'Tipo de tarea': 'taskType',
+	'Objetivo de palabras': 'wordTarget',
+	'Fecha de inicio': 'startDate',
+	'Fecha de finalización': 'endDate',
+	'Palabras iniciales': 'startSnapshot',
+	'Palabras completadas': 'completedWords',
+	'Estado': 'status',
 };
 
 // ==========================================
@@ -252,6 +308,15 @@ const NOVEL_INFO_LABELS = {
 		startDate: 'Start Date',
 		endDate: 'End Date',
 	},
+	'es': {
+		status: 'Estado',
+		synopsis: 'Sinopsis',
+		protagonist: 'Protagonista',
+		genre: 'Género',
+		wordGoal: 'Objetivo de palabras',
+		startDate: 'Fecha de inicio',
+		endDate: 'Fecha de finalización',
+	},
 } as const;
 
 /** 作品信息字段标签双向解析映射 */
@@ -270,6 +335,12 @@ export const NOVEL_INFO_LABEL_MAP: Record<string, string> = {
 	'目标字数': 'wordGoal',
 	'开始日期': 'startDate',
 	'完结日期': 'endDate',
+	'Sinopsis': 'synopsis',
+	'Protagonista': 'protagonist',
+	'Género': 'genre',
+	'Objetivo de palabras': 'wordGoal',
+	'Fecha de inicio': 'startDate',
+	'Fecha de finalización': 'endDate',
 };
 
 // ==========================================
@@ -288,6 +359,12 @@ const NOVEL_STATUS = {
 		paused: 'Paused',
 		completed: 'Completed',
 	},
+	'es': {
+		ongoing: 'En curso',
+		stockpiling: 'Acumulando capítulos',
+		paused: 'Pausada',
+		completed: 'Completada',
+	},
 } as const;
 
 /** 作品状态双向解析映射 */
@@ -304,6 +381,10 @@ export const NOVEL_STATUS_MAP: Record<string, string> = {
 	'存稿中': 'stockpiling',
 	'已暂停': 'paused',
 	'已完结': 'completed',
+		'En curso': 'ongoing',
+		'Acumulando capítulos': 'stockpiling',
+		'Pausada': 'paused',
+		'Completada': 'completed',
 };
 
 // ==========================================
@@ -324,6 +405,13 @@ const CORKBOARD_STATUS = {
 		revising: 'Revising',
 		final: 'Final',
 	},
+	'es': {
+		unwritten: 'Sin escribir',
+		outline: 'Esquema',
+		draft: 'Borrador',
+		revising: 'Revisión',
+		final: 'Finalizado',
+	},
 } as const;
 
 /** 章节卡片状态双向解析映射 */
@@ -343,6 +431,11 @@ export const CORKBOARD_STATUS_MAP: Record<string, string> = {
 	'草稿': 'draft',
 	'修稿中': 'revising',
 	'已完稿': 'final',
+		'Sin escribir': 'unwritten',
+		'Esquema': 'outline',
+		'Borrador': 'draft',
+		'Revisión': 'revising',
+		'Finalizado': 'final',
 };
 
 // ==========================================
@@ -363,7 +456,12 @@ const LORE_LABELS = {
 		alias: 'Alias',
 		type: 'Type',
 		relation: 'Relation',
-	},
+	}, 
+	    es: {
+        alias: 'Alias',
+        type: 'Tipo',
+        relation: 'Relación',
+    },
 } as const;
 
 /** 设定文档字段标签双向解析映射 */
@@ -461,16 +559,26 @@ const DEFAULT_NAMES = {
 		loreFolderName: 'Lore',
 		homepageWelcome: 'Welcome back to your creative space',
 	},
+	'es': {
+		foreshadowingFileName: 'Presagios',
+		timelineFileName: 'Línea temporal',
+		taskFileName: 'Tarea con límite de tiempo',
+		novelInfoFileName: 'Información de la novela',
+		loreFolderName: 'Lore',
+		homepageWelcome: 'Bienvenido de nuevo a tu espacio creativo',
+	},
 } as const;
 
 const DEFAULT_TAGS = {
 	'zh-CN': ['人物', '情节', '世界观', '道具', '线索'],
 	'en': ['Character', 'Plot', 'Worldbuilding', 'Artifact', 'Clue'],
+	'es': ['Personaje', 'Trama', 'Mundo', 'Objeto', 'Pista'],
 } as const;
 
 const DEFAULT_TYPES = {
 	'zh-CN': ['主线', '支线', '回忆', '伏笔线', '暗线'],
 	'en': ['Main', 'Subplot', 'Flashback', 'Foreshadowing', 'Hidden'],
+	'es': ['Principal', 'Subtrama', 'Recuerdo', 'Presagio', 'Oculta'],
 } as const;
 
 /** 默认文件名键类型 */

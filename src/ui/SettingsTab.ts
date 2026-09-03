@@ -201,11 +201,12 @@ export class AccurateCountSettingTab extends PluginSettingTab {
 			.addDropdown(dropdown => {
 				dropdown.addOption('zh-CN', '中文 (Chinese)');
 				dropdown.addOption('en', 'English');
+				dropdown.addOption('es', 'Español');
 				dropdown.addOption('auto', t('setting.language-auto'));
 				dropdown.setValue(this.plugin.settings.language || 'auto');
 				dropdown.onChange(async (value: string) => {
 					const locale = value === 'auto' ? detectLocale() : value as Locale;
-					this.plugin.settings.language = value as 'zh-CN' | 'en' | 'auto';
+					this.plugin.settings.language = value as 'zh-CN' | 'en' | 'es' | 'auto';
 					await setLocale(locale);
 					void this.plugin.saveSettings();
 					// 语言切换后刷新设置面板
