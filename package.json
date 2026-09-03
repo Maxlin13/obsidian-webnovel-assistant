@@ -15,7 +15,10 @@
 		"test": "vitest run",
 		"test:coverage": "vitest run --coverage",
 		"test:watch": "vitest",
-		"lint": "npm run check:css && eslint --max-warnings=0 src/ main.ts && tsx scripts/obsidian-audit.ts && tsx scripts/i18n-audit.ts"
+		"lint": "npm run check:css && eslint --max-warnings=0 src/ main.ts && tsx scripts/obsidian-audit.ts && tsx scripts/i18n-audit.ts",
+		"i18n:es:check": "tsx scripts/i18n-es-sync.ts --check",
+		"i18n:es:sync": "tsx scripts/i18n-es-sync.ts --sync",
+		"i18n:es:sort": "tsx scripts/i18n-es-sort.ts"
 	},
 	"keywords": [
 		"obsidian",
