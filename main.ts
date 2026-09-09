@@ -34,6 +34,7 @@ import type { StickyNoteDataManager } from './src/services/StickyNoteDataManager
 import type { TypographyManager } from './src/services/TypographyManager';
 import type { ChapterMergeManager } from './src/services/ChapterMergeManager';
 import type { ProofreadingManager } from './src/services/ProofreadingManager';
+import type { WritingJourneyService } from './src/services/WritingJourneyService';
 
 import type { CommandManager } from './src/core/CommandManager';
 import type { ViewManager } from './src/core/ViewManager';
@@ -124,6 +125,7 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 	get typographyManager(): TypographyManager { return this.services.get('TypographyManager'); }
 	get chapterMergeManager(): ChapterMergeManager { return this.services.get('ChapterMergeManager'); }
 	get proofreadingManager(): ProofreadingManager { return this.services.get('ProofreadingManager'); }
+	get writingJourneyService(): WritingJourneyService { return this.services.get('WritingJourneyService'); }
 
 	isLayoutReady: boolean = false;
 
@@ -724,11 +726,11 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 	}
 
 
-	refreshStatusViews(includeChart = false) {
+	refreshStatusViews(includeChart = false, immediate = false) {
 		const leaves = this.app.workspace.getLeavesOfType(STATUS_VIEW_TYPE);
 		for (const leaf of leaves) {
 			if (leaf.view instanceof WritingStatusView) {
-				void leaf.view.updateData();
+				void leaf.view.updateData(immediate);
 				if (includeChart) {
 					leaf.view.renderMiniChart(true);
 				}

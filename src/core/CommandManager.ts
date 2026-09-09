@@ -1,4 +1,4 @@
-import { Notice, TFile } from 'obsidian';
+import { MarkdownView, Notice, TFile } from 'obsidian';
 import { isDesktop } from '../utils/platform';
 import type { WebNovelAssistantPlugin } from '../types/plugin';
 import { copyDocumentContent } from '../utils/ui';
@@ -20,6 +20,8 @@ import { Logger } from '../utils/Logger';
 import { DailyStatsActionModal, type DailyStatsAction } from '../ui/DailyStatsActionModal';
 import { AnnotateDictModal } from '../ui/AnnotateDictModal';
 import { isSelectionEligibleForAnnotate } from '../utils/proofreadingHelpers';
+import { splitChapterAtCursor } from '../services/ChapterSplitter';
+import { ChapterSplitCollisionModal } from '../ui/ChapterSplitCollisionModal';
 
 function getSelectedOrCursorWord(editor: {
 	getSelection: () => string;
@@ -56,6 +58,7 @@ export class CommandManager {
 		this.registerSearchCommands();
 		this.registerTypographyCommands();
 		this.registerProofreadingCommands();
+		this.registerEditorTypewriterCommands();
 	}
 
 	private registerTypographyCommands() {
@@ -303,7 +306,16 @@ export class CommandManager {
 					}
 					void (async () => {
 						try {
+							this.plugin.writingJourneyService?.markHandledCreate(newFilePath);
 							const newFile = await this.plugin.app.vault.create(newFilePath, templateContent);
+							const bookRoot = findBookRoot(this.plugin.app, this.plugin, currentFile, true);
+							if (bookRoot && this.plugin.writingJourneyService) {
+								try {
+									await this.plugin.writingJourneyService.recordChapterCreated(bookRoot, newFilePath, newFile.basename, 'create-next');
+								} catch (journeyErr) {
+									Logger.error('[CommandManager] Failed to record writing journey event for create-next:', journeyErr);
+								}
+							}
 							await this.plugin.app.workspace.getLeaf(false).openFile(newFile);
 							new Notice(t('notice.chapter-created', { name: newFileName }));
 							// 延迟触发文件树重排序，确保 DOM 挂载完成后自动恢复规则排序
@@ -316,6 +328,40 @@ export class CommandManager {
 						}
 					})();
 				});
+			}
+		});
+
+		this.plugin.addCommand({
+			id: 'split-chapter-at-cursor',
+			name: t('command.split-chapter-at-cursor'),
+			icon: 'scissors',
+			editorCheckCallback: (checking, editor, view) => {
+				if (!(view instanceof MarkdownView)) return false;
+				if (checking) return true;
+
+				void (async () => {
+					try {
+						await splitChapterAtCursor({
+							app: this.plugin.app,
+							view,
+							editor,
+							settings: this.plugin.settings,
+							onRequestName: async (suggestedName, folder, reason) => {
+								return await ChapterSplitCollisionModal.prompt(this.plugin.app, suggestedName, folder, reason);
+							},
+							onRefreshExplorer: () => {
+								this.plugin.fileExplorerPatcher?.refreshManually();
+							},
+							writingJourneyService: this.plugin.writingJourneyService,
+							plugin: this.plugin
+						});
+					} catch (err) {
+						Logger.error('[CommandManager] Unexpected error splitting chapter:', err);
+						new Notice(t('notice.split-chapter-create-failed', { error: String(err) }));
+					}
+				})();
+
+				return true;
 			}
 		});
 
@@ -697,5 +743,63 @@ export class CommandManager {
 				return true;
 			}
 		});
+	}
+
+	private registerEditorTypewriterCommands(): void {
+		this.plugin.addCommand({
+			id: 'toggle-editor-typewriter',
+			name: t('command.toggle-editor-typewriter'),
+			icon: 'align-center',
+			callback: async () => {
+				await this.toggleEditorTypewriter();
+			}
+		});
+	}
+
+	private async toggleEditorTypewriter(): Promise<void> {
+		if (!this.plugin.settings.editorTypewriter) {
+			this.plugin.settings.editorTypewriter = {
+				enabled: false,
+				centerOffset: 0,
+				unfocusedOpacity: 0.4
+			};
+		}
+
+		const previousState = this.plugin.settings.editorTypewriter.enabled;
+		const nextState = !previousState;
+		this.plugin.settings.editorTypewriter.enabled = nextState;
+
+		try {
+			await this.plugin.saveSettings();
+		} catch (error) {
+			this.plugin.settings.editorTypewriter.enabled = previousState;
+			Logger.error('[CommandManager] 切换普通编辑打字机滚动失败:', error);
+			new Notice(t('notice.save-settings-failed'));
+			return;
+		}
+
+		try {
+			this.refreshOpenEditors();
+		} catch (error) {
+			Logger.error('[CommandManager] 刷新普通编辑打字机状态失败:', error);
+		}
+		new Notice(
+			nextState
+				? t('notice.editor-typewriter-enabled')
+				: t('notice.editor-typewriter-disabled')
+		);
+	}
+
+	private refreshOpenEditors(): void {
+		const leaves = this.plugin.app.workspace.getLeavesOfType('markdown');
+		for (const leaf of leaves) {
+			const view = leaf.view;
+			if (view instanceof MarkdownView && view.editor) {
+				const cm = (view.editor as unknown as { cm?: { dispatch: (tr: Record<string, unknown>) => void } }).cm;
+				if (cm && typeof cm.dispatch === 'function') {
+					cm.dispatch({});
+				}
+			}
+		}
 	}
 }

@@ -1,8 +1,19 @@
+import { MockElement } from './mocks/MockElement';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { WorkbenchView, WORKBENCH_VIEW_TYPE, type WorkbenchViewPlugin } from '../src/ui/WorkbenchView';
+import {
+	WorkbenchView,
+	WORKBENCH_VIEW_TYPE,
+	type WorkbenchViewPlugin
+} from '../src/ui/WorkbenchView';
+import {
+	WORKBENCH_BOARD_IDS,
+	WORKBENCH_BOARD_LABEL_KEYS,
+	getWorkbenchBoardLabel
+} from '../src/ui/workbenchBoards';
 import { CorkboardGridRenderer } from '../src/ui/components/CorkboardGridRenderer';
 import { TimelineBoardRenderer } from '../src/ui/components/TimelineBoardRenderer';
-import type { TFile } from 'obsidian';
+import { WritingJourneyBoardRenderer } from '../src/ui/components/WritingJourneyBoardRenderer';
+import { Platform, type TFile } from 'obsidian';
 
 const { getCurrentBookContextMock, findBookRootMock, MockTFile, MockTFolder, mockMenuInstances, MockMenu } = vi.hoisted(() => {
 	class HoistedMockMenuItem {
@@ -68,170 +79,21 @@ const { getCurrentBookContextMock, findBookRootMock, MockTFile, MockTFolder, moc
 	};
 });
 
-class MockElement {
-	parentElement: MockElement | null = null;
-	children: MockElement[] = [];
-	className = '';
-	textContent = '';
-	value = '';
-	type = '';
-	selectionStart = 0;
-	selectionEnd = 0;
-	private classes = new Set<string>();
-	private attributes = new Map<string, string>();
-	private listeners = new Map<string, Array<(e?: unknown) => void>>();
-	focus = vi.fn();
-	setSelectionRange = vi.fn();
 
-	constructor(cls = '') {
-		this.className = cls;
-		if (cls) {
-			cls.split(/\s+/).filter(Boolean).forEach(c => this.classes.add(c));
-		}
-	}
-
-	get isConnected(): boolean {
-		return true;
-	}
-
-	get classList() {
-		return {
-			add: (...tokens: string[]) => {
-				tokens.forEach(t => this.classes.add(t));
-				this.className = Array.from(this.classes).join(' ');
-			},
-			remove: (...tokens: string[]) => {
-				tokens.forEach(t => this.classes.delete(t));
-				this.className = Array.from(this.classes).join(' ');
-			},
-			contains: (token: string) => this.classes.has(token),
-			toggle: (token: string, force?: boolean) => {
-				const has = force !== undefined ? force : !this.classes.has(token);
-				if (has) this.classes.add(token); else this.classes.delete(token);
-				this.className = Array.from(this.classes).join(' ');
-				return has;
-			}
-		};
-	}
-
-	addClass(...tokens: string[]) { this.classList.add(...tokens); return this; }
-	removeClass(...tokens: string[]) { this.classList.remove(...tokens); return this; }
-	toggleClass(token: string, force?: boolean) { return this.classList.toggle(token, force); }
-	hasClass(token: string) { return this.classes.has(token); }
-
-	get firstChild(): MockElement | null {
-		return this.children[0] ?? null;
-	}
-
-	empty() {
-		this.children = [];
-		this.textContent = '';
-	}
-
-	appendChild(child: MockElement) {
-		if (child.parentElement) {
-			const idx = child.parentElement.children.indexOf(child);
-			if (idx !== -1) {
-				child.parentElement.children.splice(idx, 1);
-			}
-		}
-		child.parentElement = this;
-		this.children.push(child);
-		return child;
-	}
-
-	createDiv(opts?: string | { cls?: string; text?: string }) {
-		const cls = typeof opts === 'string' ? opts : opts?.cls || '';
-		const child = new MockElement(cls);
-		if (typeof opts === 'object' && opts?.text) child.textContent = opts.text;
-		this.appendChild(child);
-		return child;
-	}
-
-	createSpan(opts?: string | { cls?: string; text?: string }) {
-		const cls = typeof opts === 'string' ? opts : opts?.cls || '';
-		const child = new MockElement(cls);
-		if (typeof opts === 'object' && opts?.text) child.textContent = opts.text;
-		this.appendChild(child);
-		return child;
-	}
-
-	createEl(tag: string, opts?: { cls?: string; text?: string; type?: string }) {
-		const cls = opts?.cls || '';
-		const child = new MockElement(cls);
-		if (opts?.text) child.textContent = opts.text;
-		if (opts?.type) child.type = opts.type;
-		this.appendChild(child);
-		return child;
-	}
-
-	setAttr(key: string, val: string) { this.attributes.set(key, val); }
-	setAttribute(key: string, val: string) { this.attributes.set(key, val); }
-	getAttribute(key: string) { return this.attributes.get(key) ?? null; }
-
-	addEventListener(event: string, fn: (e?: unknown) => void) {
-		const arr = this.listeners.get(event) ?? [];
-		arr.push(fn);
-		this.listeners.set(event, arr);
-	}
-
-	dispatchEvent(event: string, e?: unknown) {
-		const arr = this.listeners.get(event) ?? [];
-		for (const fn of arr) fn(e);
-	}
-
-	setText(text: string) {
-		this.empty();
-		this.textContent = text;
-		return this;
-	}
-
-	appendText(text: string) {
-		this.textContent += text;
-		return this;
-	}
-
-	querySelector(sel: string): MockElement | null {
-		const match = (node: MockElement): boolean => {
-			if (sel.startsWith('.')) {
-				return node.hasClass(sel.slice(1));
-			}
-			if (sel === 'input' || sel.startsWith('input[')) {
-				return node.type !== '';
-			}
-			return false;
-		};
-		const find = (node: MockElement): MockElement | null => {
-			for (const c of node.children) {
-				if (match(c)) return c;
-				const nested = find(c);
-				if (nested) return nested;
-			}
-			return null;
-		};
-		return find(this);
-	}
-
-	querySelectorAll(sel: string): MockElement[] {
-		const match = (node: MockElement): boolean => {
-			if (sel.startsWith('.')) return node.hasClass(sel.slice(1));
-			return false;
-		};
-		const results: MockElement[] = [];
-		const search = (node: MockElement) => {
-			for (const c of node.children) {
-				if (match(c)) results.push(c);
-				search(c);
-			}
-		};
-		search(this);
-		return results;
-	}
-}
 
 (globalThis as unknown as { createDiv: (opts?: unknown) => MockElement }).createDiv = function(opts?: unknown) {
 	const cls = typeof opts === 'string' ? opts : (opts as { cls?: string })?.cls || '';
 	const el = new MockElement(cls);
+	if (typeof opts === 'object' && opts !== null && 'text' in opts) {
+		el.textContent = (opts as { text: string }).text;
+	}
+	return el;
+};
+
+(globalThis as unknown as { createEl: (tag: string, opts?: unknown) => MockElement }).createEl = function(tag: string, opts?: unknown) {
+	const cls = typeof opts === 'string' ? opts : (opts as { cls?: string })?.cls || '';
+	const el = new MockElement(cls);
+	(el as unknown as { id: string }).id = '';
 	if (typeof opts === 'object' && opts !== null && 'text' in opts) {
 		el.textContent = (opts as { text: string }).text;
 	}
@@ -332,6 +194,12 @@ vi.mock('../src/ui/components/TimelineBoardRenderer', () => ({
 	}
 }));
 
+vi.mock('../src/ui/components/WritingJourneyBoardRenderer', () => ({
+	WritingJourneyBoardRenderer: {
+		render: vi.fn()
+	}
+}));
+
 vi.mock('../src/i18n', () => ({
 	t: (key: string) => key
 }));
@@ -364,7 +232,12 @@ describe('WorkbenchView', () => {
 
 	beforeEach(() => {
 		vi.clearAllMocks();
+		Platform.isMobile = false;
 		mockMenuInstances.length = 0;
+		vi.stubGlobal('activeDocument', {
+			getElementById: vi.fn().mockReturnValue(null),
+			head: { appendChild: vi.fn() }
+		});
 
 		file1 = new MockTFile('第1章.md', 'NovelA/第1章.md');
 
@@ -421,6 +294,17 @@ describe('WorkbenchView', () => {
 				findForeshadowingFile: vi.fn().mockReturnValue(null),
 				parseEntries: vi.fn().mockReturnValue([]),
 				buildChapterForeshadowingMap: vi.fn().mockResolvedValue(new Map())
+			},
+			writingJourneyService: {
+				getJourneyLog: vi.fn().mockResolvedValue({ status: 'valid', log: { version: 1, events: [] } }),
+				recordChapterCreated: vi.fn().mockResolvedValue(undefined),
+				recordChapterRenamed: vi.fn().mockResolvedValue(undefined),
+				recordChapterDeleted: vi.fn().mockResolvedValue(undefined),
+				recordChapterStatusChanged: vi.fn().mockResolvedValue(undefined),
+				recordWorkStatusChanged: vi.fn().mockResolvedValue(undefined),
+				markHandledCreate: vi.fn(),
+				markHandledRename: vi.fn(),
+				markHandledDelete: vi.fn()
 			},
 			getTrackedMarkdownFiles: vi.fn().mockReturnValue([file1] as unknown as TFile[]),
 			getVaultMarkdownFiles: vi.fn().mockReturnValue([file1] as unknown as TFile[]),
@@ -487,7 +371,7 @@ describe('WorkbenchView', () => {
 		expect(cancelSpy).toHaveBeenCalledWith('workbench-refresh');
 	});
 
-	it('should reload board when debounced refresh or lore-updated triggers in non-sticky modes with proper delays', async () => {
+	it('should reload board when debounced refresh or lore-updated triggers with proper delays', async () => {
 		const vaultHandlers: Record<string, ((...args: unknown[]) => void)> = {};
 		const metadataHandlers: Record<string, ((...args: unknown[]) => void)> = {};
 		const workspaceHandlers: Record<string, ((...args: unknown[]) => void)> = {};
@@ -535,117 +419,6 @@ describe('WorkbenchView', () => {
 		reloadSpy.mockClear();
 		workspaceHandlers['webnovel-workbench-lore-updated']();
 		expect(reloadSpy).toHaveBeenCalledTimes(1);
-	});
-
-	it('should not schedule workbench-refresh or reload board on file/metadata events or lore-updated while in sticky mode', async () => {
-		const vaultHandlers: Record<string, ((...args: unknown[]) => void)> = {};
-		const metadataHandlers: Record<string, ((...args: unknown[]) => void)> = {};
-		const workspaceHandlers: Record<string, ((...args: unknown[]) => void)> = {};
-
-		mockApp.vault.on.mockImplementation((event: string, handler: (...args: unknown[]) => void) => {
-			vaultHandlers[event] = handler;
-		});
-		mockApp.metadataCache.on.mockImplementation((event: string, handler: (...args: unknown[]) => void) => {
-			metadataHandlers[event] = handler;
-		});
-		mockApp.workspace.on.mockImplementation((event: string, handler: (...args: unknown[]) => void) => {
-			workspaceHandlers[event] = handler;
-		});
-
-		const debounceSpy = vi.fn();
-		plugin.adaptiveDebounceManager = {
-			debounceFixed: debounceSpy,
-			cancel: vi.fn()
-		};
-
-		const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
-		(view as unknown as { container: unknown }).container = view.contentEl;
-		(view as unknown as { sortMode: string }).sortMode = 'sticky';
-		const reloadSpy = vi.spyOn(view, 'reloadBoard').mockImplementation(async () => {});
-
-		// Trigger rename while in sticky mode
-		vaultHandlers['rename'](file1, 'NovelA/old.md');
-		expect(debounceSpy).not.toHaveBeenCalled();
-		expect(reloadSpy).not.toHaveBeenCalled();
-
-		// Trigger delete while in sticky mode
-		vaultHandlers['delete'](file1);
-		expect(debounceSpy).not.toHaveBeenCalled();
-		expect(reloadSpy).not.toHaveBeenCalled();
-
-		// Trigger modify while in sticky mode
-		vaultHandlers['modify'](file1);
-		expect(debounceSpy).not.toHaveBeenCalled();
-		expect(reloadSpy).not.toHaveBeenCalled();
-
-		// Trigger metadataCache changed while in sticky mode
-		metadataHandlers['changed'](file1);
-		expect(debounceSpy).not.toHaveBeenCalled();
-		expect(reloadSpy).not.toHaveBeenCalled();
-
-		// Trigger lore-updated while in sticky mode
-		workspaceHandlers['webnovel-workbench-lore-updated']();
-		expect(reloadSpy).not.toHaveBeenCalled();
-	});
-
-	it('should not reload board if a debounced refresh callback runs after switching to sticky mode', async () => {
-		const vaultHandlers: Record<string, ((...args: unknown[]) => void)> = {};
-		mockApp.vault.on.mockImplementation((event: string, handler: (...args: unknown[]) => void) => {
-			vaultHandlers[event] = handler;
-		});
-
-		let queuedCallback: (() => void) | null = null;
-		const debounceSpy = vi.fn((_key: string, fn: () => void) => {
-			queuedCallback = fn;
-		});
-		plugin.adaptiveDebounceManager = {
-			debounceFixed: debounceSpy,
-			cancel: vi.fn()
-		};
-
-		const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
-		(view as unknown as { container: unknown }).container = view.contentEl;
-		(view as unknown as { sortMode: string }).sortMode = 'default';
-
-		// Trigger modify while in default mode -> callback is queued
-		vaultHandlers['modify'](file1);
-		expect(debounceSpy).toHaveBeenCalledWith('workbench-refresh', expect.any(Function), 1000);
-		expect(queuedCallback).not.toBeNull();
-
-		const reloadSpy = vi.spyOn(view, 'reloadBoard').mockImplementation(async () => {});
-
-		// User enters sticky mode before debounce callback fires
-		(view as unknown as { sortMode: string }).sortMode = 'sticky';
-
-		// Now the debounced callback executes
-		queuedCallback!();
-
-		// It must re-check sortMode and NOT call reloadBoard
-		expect(reloadSpy).not.toHaveBeenCalled();
-	});
-
-	it('should forward webnovel:notes-changed to StickyNoteListRenderer.syncNotesFromManager without board reload', async () => {
-		const workspaceHandlers: Record<string, ((...args: unknown[]) => void)> = {};
-		mockApp.workspace.on.mockImplementation((event: string, handler: (...args: unknown[]) => void) => {
-			workspaceHandlers[event] = handler;
-		});
-
-		const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
-		(view as unknown as { container: unknown }).container = view.contentEl;
-		(view as unknown as { sortMode: string }).sortMode = 'sticky';
-
-		const syncNotesMock = vi.fn();
-		(view as unknown as { stickyNoteListRenderer: unknown }).stickyNoteListRenderer = {
-			syncNotesFromManager: syncNotesMock
-		};
-
-		const reloadSpy = vi.spyOn(view, 'reloadBoard').mockImplementation(async () => {});
-
-		// Trigger webnovel:notes-changed
-		workspaceHandlers['webnovel:notes-changed']();
-
-		expect(syncNotesMock).toHaveBeenCalledTimes(1);
-		expect(reloadSpy).not.toHaveBeenCalled();
 	});
 
 	it('should await requestAnimationFrame restoration in reloadBoard and properly flush pending reload', async () => {
@@ -995,6 +768,328 @@ describe('WorkbenchView', () => {
 			const setBookPathSpy = vi.spyOn(view, 'setBookPath');
 			menu.items[0].clickHandler?.();
 			expect(setBookPathSpy).toHaveBeenCalledWith('Novels/第1部');
+		});
+	});
+
+	describe('Lifecycle & Generation Safety', () => {
+		it('should cancel hasPendingReload on close, gate closed reloads, and prevent restarting after close', async () => {
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			view.currentBookPath = 'NovelA';
+			(view as unknown as { container: unknown }).container = view.contentEl;
+
+			let renderCount = 0;
+			const renderDeferred: { resolve?: () => void } = {};
+			const viewInternal = view as unknown as {
+				isClosed: boolean;
+				isReloadingBoard: boolean;
+				hasPendingReload: boolean;
+				renderBoard: () => Promise<void>;
+			};
+
+			viewInternal.renderBoard = vi.fn().mockImplementation(() => {
+				renderCount++;
+				return new Promise<void>((resolve) => {
+					renderDeferred.resolve = resolve;
+				});
+			});
+
+			// Start first reload
+			const reload1 = view.reloadBoard();
+			expect(viewInternal.isReloadingBoard).toBe(true);
+
+			// Queue a pending reload
+			void view.reloadBoard();
+			expect(viewInternal.hasPendingReload).toBe(true);
+			expect(renderCount).toBe(1);
+
+			// Now close the view while reload is in-flight
+			await view.onClose();
+
+			expect(viewInternal.isClosed).toBe(true);
+			expect(viewInternal.hasPendingReload).toBe(false);
+
+			// Finish the in-flight render
+			renderDeferred.resolve?.();
+			await reload1;
+
+			// Reload should NOT have restarted after close
+			expect(renderCount).toBe(1);
+			expect(viewInternal.isReloadingBoard).toBe(false);
+			expect(viewInternal.hasPendingReload).toBe(false);
+
+			// Any further reloadBoard call on closed view is gated and returns immediately
+			await view.reloadBoard();
+			expect(renderCount).toBe(1);
+		});
+
+		it('should own local component per render, unload stale component on supersede, and swap only current generation', async () => {
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			view.currentBookPath = 'NovelA';
+			(view as unknown as { container: unknown }).container = view.contentEl;
+			(view as unknown as { sortMode: string }).sortMode = 'timeline';
+
+			const capturedComponents: Array<import('obsidian').Component> = [];
+			const render1Deferred: { resolve?: () => void } = {};
+
+			(TimelineBoardRenderer.render as ReturnType<typeof vi.fn>).mockImplementation((opts: { ownerComponent?: import('obsidian').Component }) => {
+				if (opts.ownerComponent) {
+					capturedComponents.push(opts.ownerComponent);
+				}
+				if (capturedComponents.length === 1) {
+					return new Promise<void>((resolve) => {
+						render1Deferred.resolve = resolve;
+					});
+				}
+				return Promise.resolve();
+			});
+
+			const viewInternal = view as unknown as {
+				renderBoard: () => Promise<void>;
+				currentRenderId: number;
+				currentBoardComponent: import('obsidian').Component | null;
+			};
+
+			// Start render 1 (in-flight)
+			const render1Promise = viewInternal.renderBoard();
+			await Promise.resolve();
+			expect(capturedComponents).toHaveLength(1);
+			const comp1 = capturedComponents[0];
+			expect(comp1).toBeDefined();
+			expect(comp1.load).toHaveBeenCalled();
+			expect(comp1.unload).not.toHaveBeenCalled();
+
+			// Start render 2 before render 1 finishes -> render 1 becomes stale
+			const render2Promise = viewInternal.renderBoard();
+			await Promise.resolve();
+			expect(capturedComponents).toHaveLength(2);
+			const comp2 = capturedComponents[1];
+			expect(comp2).not.toBe(comp1);
+
+			// Finish render 1 (now stale)
+			render1Deferred.resolve?.();
+			await render1Promise;
+
+			// Stale comp1 must be unloaded and not become the active component
+			expect(comp1.unload).toHaveBeenCalled();
+			expect(viewInternal.currentBoardComponent).not.toBe(comp1);
+
+			// Let render 2 finish
+			await render2Promise;
+
+			// Successful comp2 becomes the displayed board component
+			expect(viewInternal.currentBoardComponent).toBe(comp2);
+			expect(comp2.unload).not.toHaveBeenCalled();
+
+			// Start render 3 while comp2 is displayed
+			const render3Deferred: { resolve?: () => void } = {};
+			(TimelineBoardRenderer.render as ReturnType<typeof vi.fn>).mockImplementationOnce((opts: { ownerComponent?: import('obsidian').Component }) => {
+				if (opts.ownerComponent) {
+					capturedComponents.push(opts.ownerComponent);
+				}
+				return new Promise<void>((resolve) => {
+					render3Deferred.resolve = resolve;
+				});
+			});
+
+			const render3Promise = viewInternal.renderBoard();
+			await Promise.resolve();
+			expect(capturedComponents).toHaveLength(3);
+			const comp3 = capturedComponents[2];
+
+			// Crucial: Old comp2 must NOT be unloaded while render 3 is still pending
+			expect(comp2.unload).not.toHaveBeenCalled();
+			expect(viewInternal.currentBoardComponent).toBe(comp2);
+
+			// Close view while render 3 is in-flight: unloads displayed comp2
+			await view.onClose();
+			expect(comp2.unload).toHaveBeenCalled();
+			expect(viewInternal.currentBoardComponent).toBeNull();
+
+			// Late finishing in-flight render 3 must be disposed immediately without swapping
+			render3Deferred.resolve?.();
+			await render3Promise;
+			expect(comp3.unload).toHaveBeenCalled();
+			expect(viewInternal.currentBoardComponent).toBeNull();
+		});
+	});
+
+	describe('Workbench Board Visibility and Fallbacks', () => {
+		it('should default all 6 boards enabled for backward compatibility when workbenchBoardVisibility is undefined', async () => {
+			(plugin.settings as Record<string, unknown>).workbenchBoardVisibility = undefined;
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			view.currentBookPath = 'NovelA';
+			(view as unknown as { container: unknown }).container = view.contentEl;
+			await (view as unknown as { renderBoard: () => Promise<void> }).renderBoard();
+
+			const toggleGroup = view.contentEl.querySelector('.wn-corkboard-toggle-group');
+			expect(toggleGroup).toBeDefined();
+			const buttons = toggleGroup?.querySelectorAll('.wn-corkboard-toggle-btn');
+			// All 6 boards (default, timeline, lore, foreshadowing, task, journey) should be rendered
+			expect(buttons?.length).toBe(6);
+			expect((view as unknown as { sortMode: string }).sortMode).toBe('default');
+		});
+
+		it('should fall back to first available board when active or persisted mode is hidden', async () => {
+			plugin.settings.corkboardSortMode = 'lore';
+			(plugin.settings as Record<string, unknown>).workbenchBoardVisibility = {
+				default: false,
+				timeline: true,
+				lore: false,
+				foreshadowing: true,
+				task: true,
+				journey: false
+			};
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			view.currentBookPath = 'NovelA';
+			(view as unknown as { container: unknown }).container = view.contentEl;
+
+			await view.onOpen();
+			// Since 'lore' and 'default' are hidden, first available is 'timeline'
+			expect((view as unknown as { sortMode: string }).sortMode).toBe('timeline');
+
+			await (view as unknown as { renderBoard: () => Promise<void> }).renderBoard();
+			const toggleGroup = view.contentEl.querySelector('.wn-corkboard-toggle-group');
+			const buttons = toggleGroup?.querySelectorAll('.wn-corkboard-toggle-btn');
+			expect(buttons?.length).toBe(3); // timeline, foreshadowing, task
+			expect((view as unknown as { sortMode: string }).sortMode).toBe('timeline');
+		});
+
+		it('should show localized empty guidance with no board renderer and keep header usable to select book when all boards are disabled', async () => {
+			(plugin.settings as Record<string, unknown>).workbenchBoardVisibility = {
+				default: false,
+				timeline: false,
+				lore: false,
+				foreshadowing: false,
+				task: false,
+				journey: false
+			};
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			view.currentBookPath = 'NovelA';
+			(view as unknown as { container: unknown }).container = view.contentEl;
+
+			await (view as unknown as { renderBoard: () => Promise<void> }).renderBoard();
+
+			// No board renderer should be called
+			expect(CorkboardGridRenderer.render).not.toHaveBeenCalled();
+			expect(TimelineBoardRenderer.render).not.toHaveBeenCalled();
+			expect(WritingJourneyBoardRenderer.render).not.toHaveBeenCalled();
+
+			// Localized empty guidance must be displayed
+			const emptyMsg = view.contentEl.querySelector('.wn-corkboard-empty-msg');
+			expect(emptyMsg).toBeDefined();
+			expect(emptyMsg?.textContent).toBe('corkboard.no-boards-enabled');
+
+			// Header must remain usable to select novel
+			const switchSpan = view.contentEl.querySelector('.wn-corkboard-switch-novel');
+			expect(switchSpan).toBeDefined();
+			(switchSpan as HTMLElement | null)?.click?.();
+			expect(mockMenuInstances.length).toBe(1);
+
+			// Active mode is null
+			expect((view as unknown as { sortMode: unknown }).sortMode).toBeNull();
+		});
+
+		it('should fall back to first visible board when legacy sticky sort mode is configured', async () => {
+			plugin.settings.corkboardSortMode = 'sticky';
+			(plugin.settings as Record<string, unknown>).workbenchBoardVisibility = {
+				default: true,
+				timeline: true,
+				lore: true,
+				foreshadowing: true,
+				task: true,
+				journey: true
+			};
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			view.currentBookPath = 'NovelA';
+			(view as unknown as { container: unknown }).container = view.contentEl;
+
+			await view.onOpen();
+			// 'sticky' is legacy in workbench, must fall back to first available visible board ('default')
+			expect((view as unknown as { sortMode: string }).sortMode).toBe('default');
+
+			await (view as unknown as { renderBoard: () => Promise<void> }).renderBoard();
+			const toggleGroup = view.contentEl.querySelector('.wn-corkboard-toggle-group');
+			const buttons = toggleGroup?.querySelectorAll('.wn-corkboard-toggle-btn');
+			expect(buttons?.length).toBe(6);
+		});
+
+		it('should render WritingJourneyBoardRenderer when journey board is active', async () => {
+			plugin.settings.corkboardSortMode = 'journey';
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			view.currentBookPath = 'NovelA';
+			(view as unknown as { container: unknown }).container = view.contentEl;
+
+			await view.onOpen();
+			expect((view as unknown as { sortMode: string }).sortMode).toBe('journey');
+
+			await (view as unknown as { renderBoard: () => Promise<void> }).renderBoard();
+			expect(WritingJourneyBoardRenderer.render).toHaveBeenCalledWith(
+				expect.objectContaining({
+					currentBookPath: 'NovelA',
+					query: '',
+					isDescending: true
+				})
+			);
+		});
+
+		it('should immediately update open workbench views when webnovel-workbench-boards-changed event fires', async () => {
+			let boardsChangedHandler: (() => void) | undefined;
+			mockApp.workspace.on.mockImplementation((event: string, handler: (...args: unknown[]) => void) => {
+				if (event === 'webnovel-workbench-boards-changed') {
+					boardsChangedHandler = handler as () => void;
+				}
+			});
+
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			view.currentBookPath = 'NovelA';
+			(view as unknown as { container: unknown }).container = view.contentEl;
+			await (view as unknown as { renderBoard: () => Promise<void> }).renderBoard();
+
+			expect(boardsChangedHandler).toBeDefined();
+			const reloadSpy = vi.spyOn(view, 'reloadBoard');
+
+			plugin.settings.workbenchBoardVisibility = { default: false, timeline: false, lore: false, foreshadowing: false, task: false, journey: false };
+			boardsChangedHandler!();
+			expect(reloadSpy).toHaveBeenCalled();
+			await reloadSpy.mock.results[0].value;
+			expect(view.contentEl.querySelector('.wn-corkboard-empty-msg')?.textContent).toBe('corkboard.no-boards-enabled');
+			plugin.settings.workbenchBoardVisibility!.default = true;
+			boardsChangedHandler!();
+			await reloadSpy.mock.results[1].value;
+			expect(view.contentEl.querySelectorAll('.wn-corkboard-toggle-btn').length).toBe(1);
+		});
+
+		it('should toggle journey sort descending/ascending independently from chapter sort', async () => {
+			plugin.settings.corkboardSortMode = 'journey';
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			view.currentBookPath = 'NovelA';
+			(view as unknown as { container: unknown }).container = view.contentEl;
+
+			await view.onOpen();
+			await (view as unknown as { renderBoard: () => Promise<void> }).renderBoard();
+
+			expect((view as unknown as { isJourneyDescending: boolean }).isJourneyDescending).toBe(true);
+			expect((view as unknown as { isDescending: boolean }).isDescending).toBe(false);
+
+			const sortToggle = view.contentEl.querySelector('.wn-workbench-sort-toggle') as unknown as MockElement;
+			expect(sortToggle).toBeDefined();
+
+			const reloadSpy = vi.spyOn(view, 'reloadBoard');
+			sortToggle.click();
+
+			expect((view as unknown as { isJourneyDescending: boolean }).isJourneyDescending).toBe(false);
+			expect((view as unknown as { isDescending: boolean }).isDescending).toBe(false);
+			expect(reloadSpy).toHaveBeenCalled();
+		});
+
+		it('should match workbench board label keys and getWorkbenchBoardLabel for all boards', () => {
+			for (const boardId of WORKBENCH_BOARD_IDS) {
+				const labelKey = WORKBENCH_BOARD_LABEL_KEYS[boardId];
+				expect(labelKey).toBeDefined();
+				expect(labelKey.length).toBeGreaterThan(0);
+				expect(getWorkbenchBoardLabel(boardId)).toBe(labelKey);
+			}
+			expect(WORKBENCH_BOARD_LABEL_KEYS.journey).toBe('corkboard.sort-journey');
 		});
 	});
 });
