@@ -200,13 +200,14 @@ export class AccurateCountSettingTab extends PluginSettingTab {
 		new Setting(containerEl).setName(t('setting.language')).setDesc(t('setting.language-desc'))
 			.addDropdown(dropdown => {
 				dropdown.addOption('zh-CN', '中文 (Chinese)');
+				dropdown.addOption('zh-TW', '繁體中文 (Traditional Chinese)');
 				dropdown.addOption('en', 'English');
 				dropdown.addOption('es', 'Español');
 				dropdown.addOption('auto', t('setting.language-auto'));
 				dropdown.setValue(this.plugin.settings.language || 'auto');
 				dropdown.onChange(async (value: string) => {
 					const locale = value === 'auto' ? detectLocale() : value as Locale;
-					this.plugin.settings.language = value as 'zh-CN' | 'en' | 'es' | 'auto';
+					this.plugin.settings.language = value as Locale | 'auto';
 					await setLocale(locale);
 					void this.plugin.saveSettings();
 					// 语言切换后刷新设置面板
@@ -1620,6 +1621,30 @@ export class AccurateCountSettingTab extends PluginSettingTab {
 					this.refreshOpenEditors();
 				}));
 
+		new Setting(containerEl).setName(t('setting.immersive-pomodoro-title')).setHeading();
+
+		new Setting(containerEl)
+			.setName(t('setting.immersive-pomodoro-enabled'))
+			.setDesc(t('setting.immersive-pomodoro-enabled-desc'))
+			.addToggle(toggle => toggle
+				.setValue(this.plugin.settings.immersive.pomodoroEnabled ?? false)
+				.onChange(async (value) => {
+					this.plugin.settings.immersive.pomodoroEnabled = value;
+					await this.plugin.saveSettings();
+				}));
+
+		new Setting(containerEl)
+			.setName(t('setting.immersive-pomodoro-interval'))
+			.setDesc(t('setting.immersive-pomodoro-interval-desc'))
+			.addSlider(slider => slider
+				.setLimits(20, 180, 5)
+				.setValue(this.plugin.settings.immersive.pomodoroInterval ?? 30)
+				.setDynamicTooltip()
+				.onChange(async (value) => {
+					this.plugin.settings.immersive.pomodoroInterval = value;
+					await this.plugin.saveSettings();
+				}));
+
 		new Setting(containerEl).setName(t('setting.immersive-dashboard-toggles')).setHeading();
 
 		new Setting(containerEl)
@@ -1682,6 +1707,15 @@ export class AccurateCountSettingTab extends PluginSettingTab {
 				.setValue(this.plugin.settings.immersive.immersiveShowSessionWords)
 				.onChange(async (value) => {
 					this.plugin.settings.immersive.immersiveShowSessionWords = value;
+					await this.plugin.saveSettings();
+				}));
+
+		new Setting(containerEl)
+			.setName(t('setting.show-current-time'))
+			.addToggle(toggle => toggle
+				.setValue(this.plugin.settings.immersive.immersiveShowCurrentTime ?? false)
+				.onChange(async (value) => {
+					this.plugin.settings.immersive.immersiveShowCurrentTime = value;
 					await this.plugin.saveSettings();
 				}));
 	}

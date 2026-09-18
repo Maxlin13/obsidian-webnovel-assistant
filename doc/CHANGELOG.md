@@ -1,3 +1,121 @@
+## 🔧 v3.9.9
+
+### 新增功能
+
+- **工作台重要卡片筛选**：在“全章节”与“伏笔看板”的搜索框右侧新增星标筛选图标，以空心/实心状态表示是否仅展示重要卡片；支持与既有关键词搜索、伏笔标签筛选组合过滤，筛选计数与无结果状态实时联动，两看板保持独立内存状态。
+
+### Bug 修复
+
+- **重要卡片星标**：修复手机端章节与设定卡片的星标可能遮挡标题或状态文字、平板端星标显示异常，以及时间线事件的星标与删除按钮会随正文滚动或受滚动条挤压的问题；同时统一有无滚动条时的正文宽度，以两端对齐改善正文右侧的不规则留白，并加宽手机端事件卡片。
+- **卡片首行缩进**：修复开启“排版 → 应用至卡片正文”后，章节与设定卡片编辑态以及时间线事件卡片在阅读与编辑态出现整段缩进或仅首段缩进的问题；全面复用段落行架构，使每个自然段的首行均保留设定缩进，自动换行的后续行靠左对齐且不产生多余缩进字符。
+
+### English Changelog
+
+#### New Features
+
+- **Workbench Important Card Filter**: Added a star filter icon immediately to the right of the search field in the "All Chapters" and "Foreshadowing" boards, using outlined/filled states to show whether only important cards are displayed; it composes with keyword and foreshadowing tag filters, updates result counts and empty states immediately, and maintains independent in-memory state between boards.
+
+#### Bug Fixes
+
+- **Important Card Stars**: Fixed important-star controls overlapping chapter or lore card header content on phones, incorrect star rendering on tablets, and timeline event star/delete controls moving or scrolling away with overflowing text; event text now keeps a consistent width with or without a scrollbar, uses justified alignment to reduce uneven right-side gaps, and phone event cards are wider.
+- **Card Paragraph Indentation**: Fixed chapter and lore card editors, as well as timeline event cards in both display and editing modes, either block-indenting all wrapped lines or indenting only the first paragraph when Typography → Apply to Cards is enabled; all card bodies now consistently use the paragraph-line architecture so each paragraph visually indents, wrapped continuation lines align to the left edge, and no indentation characters are persisted.
+
+---
+
+## 🔧 v3.9.8
+
+### 新增功能
+
+- **重要卡片星标与高亮**：伏笔、时间线事件、章节、任务和设定卡片均可标记为重要。重要卡片会显示金色星标与轮廓，设定悬浮预览中也会同步显示。
+- **沉浸模式番茄钟提醒**：可在沉浸模式中启用番茄钟，并设置 20 至 180 分钟的提醒间隔。时间到达后会弹窗提醒并显示休息时长，可选择开启下一轮或在本次沉浸模式中不再提醒。
+- **沉浸模式当前时间**：可在沉浸模式顶部数据栏显示精确到秒的当前时间。
+
+### 功能优化
+
+- **沉浸章节列表参考文档标记**：参考区当前打开的文档会在章节列表中显示混合浅黄色的主题色背景，并与主编辑区的选中状态独立同步；重新进入沉浸模式并恢复上次参考文档时也会自动显示。
+
+### Bug 修复
+
+- **多卷章节合并顺序**：合并多卷作品时现在会先按卷分组，再按工作台一致的顺序导出，避免各卷从相同章号开始时出现卷顺序颠倒或章节交错。
+- **跨卷同名章节伏笔归属**：状态侧栏现在会按章节路径解析伏笔来源与回收位置，不再将一卷的记录误显示到另一卷的同名章节。
+
+### English Changelog
+
+#### New Features
+
+- **Important Card Star & Highlight**: Foreshadowing, timeline event, chapter, task, and lore cards can now be marked as important. Important cards display a gold star and outline, including in lore hover previews.
+- **Immersive Mode Pomodoro Reminder**: Enable Pomodoro reminders in immersive mode and choose an interval from 20 to 180 minutes. When time is up, the reminder shows elapsed break time and lets you start the next round or stop reminders for the current immersive session.
+- **Immersive Mode Current Time**: Optionally show the current time, accurate to the second, in the immersive mode dashboard.
+
+#### Enhancements
+
+- **Immersive Chapter List Reference Marker**: The document currently open in the reference pane now uses a light-yellow-tinted accent background in the chapter list, independently of the main editor selection; the marker also appears automatically when re-entering immersive mode restores the previous reference document.
+
+#### Bug Fixes
+
+- **Multi-volume Chapter Merge Order**: Merged documents now group chapters by volume and follow the same deterministic order as the Workbench, preventing reversed or interleaved volumes when chapter numbering restarts in each volume.
+- **Duplicate Chapter Foreshadowing Attribution**: The writing status sidebar now resolves foreshadowing source and recovery references by chapter path, preventing records from one volume from appearing on a same-named chapter in another volume.
+
+---
+
+## 🔧 v3.9.7
+
+### 新增功能
+
+- **繁体中文支持**：插件界面和生成的作品文件（如设定、伏笔等模板和标签）现已全面支持繁体中文（zh-TW）。感谢 [@ycc90123](https://github.com/ycc90123) 通过 [PR #29](https://github.com/HatanoChihiro/obsidian-webnovel-assistant/pull/29) 贡献繁体中文翻译。
+
+### 功能优化
+
+- **时间轴看板未关联侧栏折叠**：桌面端时间轴看板支持一键折叠右侧未关联章节侧栏，提供更开阔的时间瀑布流视野；折叠后在右侧边界保留半隐式展开按钮与章节归还拖拽槽，且状态在当前工作台生命周期内持续有效。
+
+### Bug 修复
+
+- **校对建议悬浮卡片视口防溢出**：统一校对建议卡片的最大高度平台策略（桌面端与平板 350px、手机端 240px）与纵向滚动；根据匹配文本周围的视口可用空间智能选择向上或向下展开，并在超长建议项或小屏视口下严格限制在屏幕可视范围内。
+- **工作台新增章节目标分卷与编号推断**：修复多卷作品在各分卷独立从 1 编号或关闭智能排序时，工作台新增章节可能误选首卷或既有章节编号的问题；即使看板采用 Obsidian 默认排序，新增章节仍按中文或阿拉伯数字章节规则独立识别最新卷与卷内最后一章，并支持作品内嵌套子目录继承与空卷根目录回退。
+
+### English Changelog
+
+#### New Features
+
+- **Traditional Chinese Support**: Full interface and generated file support (e.g., templates and tags for Lore, Foreshadowing, etc.) for Traditional Chinese (zh-TW). Thanks to [@ycc90123](https://github.com/ycc90123) for contributing the translation through [PR #29](https://github.com/HatanoChihiro/obsidian-webnovel-assistant/pull/29).
+
+#### Enhancements
+
+- **Timeline Board Sidebar Collapse**: Desktop Timeline Board now supports collapsing the right unscheduled-chapters sidebar for a wider timeline view; the collapsed state maintains a half-hidden edge expand button and chapter drop target, with state persisting across board rerenders during the view lifetime.
+
+#### Bug Fixes
+
+- **Proofreading Suggestion Popover Viewport Containment**: Aligned popover maximum-height platform policy (350px on desktop/tablet, 240px on phone) and added vertical scrolling for overflowing content; intelligently chooses upward vs downward expansion based on available viewport space around matched text while strictly containing the popover within viewport safe padding.
+- **Workbench New Chapter Target Volume & Name Selection**: Fixed an issue in multi-volume works where New Chapter could target the first volume or propose already used chapter numbers when volumes restarted numbering at 1 or smart sorting was disabled; even when the board follows Obsidian's native ordering, chapter creation now independently resolves the latest volume and chapter through Chinese or Arabic numeric naming rules, while retaining nested-folder inheritance and book-root fallback.
+
+---
+
+## 🔧 v3.9.6
+
+### 功能优化
+
+- **时间线正倒序浏览与工作台联动**：时间线侧面板支持正序/倒序查看，切换后时间轴看板会即时同步节点顺序；倒序查看时暂停整节点拖拽排序，避免意外改动原时间线顺序。
+- **写作历程状态字数快照**：变更章节状态时自动记录并展示当时章节字数，支持本地化数字格式与关键词过滤，历史记录保持向下兼容。
+- **写作历程移动端排版**：统一移动端写作历程字号层级；手机竖屏下优先完整显示状态变化与字数，过长的章节文件名保持省略，桌面端排版不变。
+
+### Bug 修复
+
+- **打字机模式搜索定位**：修复 Obsidian 内置查找回车导航时视口被锁定无法跳转，以及高级搜索结果定位时的视口冻结与滚动闪烁问题。
+
+### English Changelog
+
+#### Enhancements
+
+- **Timeline Viewing Order & Workbench Sync**: Added ascending/descending viewing to the Timeline side panel with immediate Timeline Board synchronization; whole-node drag sorting is paused in descending view to avoid unintended changes to the original timeline order.
+- **Writing Journey Word Count Snapshots**: Automatically captures and displays chapter word count upon status change, with locale-aware number formatting and filter support, while maintaining backward compatibility for earlier records.
+- **Writing Journey Mobile Layout**: Aligned the mobile font-size hierarchy and prioritizes complete status-change and word-count details in phone portrait view while truncating long chapter filenames; desktop layout remains unchanged.
+
+#### Bug Fixes
+
+- **Typewriter Mode Search Navigation**: Fixed an issue where pressing Enter in Obsidian's built-in Find could not navigate because the viewport was frozen, and resolved initial scroll conflict and flickering when jumping to Advanced Search results.
+
+---
+
 ## 🔧 v3.9.5
 
 ### 新增功能

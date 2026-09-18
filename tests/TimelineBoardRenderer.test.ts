@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TimelineBoardRenderer, type TimelineBoardOptions, type TimelineBoardPlugin } from '../src/ui/components/TimelineBoardRenderer';
 import { CorkboardGridRenderer } from '../src/ui/components/CorkboardGridRenderer';
 import { ChapterSorter } from '../src/services/ChapterSorter';
-import type { App, TFile } from 'obsidian';
+import { setIcon, type App, type TFile } from 'obsidian';
 
 const { MockFile } = vi.hoisted(() => {
 	class HoistedMockFile {
@@ -40,7 +40,17 @@ class MockElement {
 	parentElement: MockElement | null = null;
 	children: MockElement[] = [];
 	className = '';
-	textContent = '';
+	private _textContent = '';
+	get textContent(): string {
+		if (this.children.length > 0) {
+			return this.children.map(c => c.textContent).join('');
+		}
+		return this._textContent;
+	}
+	set textContent(val: string) {
+		this._textContent = val;
+		this.children = [];
+	}
 	classes = new Set<string>();
 	attributes = new Map<string, string>();
 	listeners = new Map<string, Array<(e?: unknown) => void>>();
@@ -217,6 +227,7 @@ class MockElement {
 		return all[0] ?? null;
 	}
 
+	mockIsPhone = false;
 	get ownerDocument() {
 		return {
 			defaultView: mockOwnerWindow,
@@ -226,20 +237,30 @@ class MockElement {
 			}),
 			body: {
 				classList: {
-					contains: () => false
+					contains: (token: string) => token === 'is-phone' ? this.mockIsPhone : false
 				}
 			}
 		};
 	}
 }
 
+let lastOpenedModal: { contentEl: MockElement; open: () => void; close: () => void } | null = null;
+
 vi.mock('obsidian', () => ({
-	setIcon: vi.fn(),
+	setIcon: vi.fn((el: unknown, iconId: string) => {
+		(el as MockElement)?.setAttr?.('data-icon', iconId);
+	}),
 	Notice: vi.fn(),
 	Modal: class {
+		contentEl = new MockElement();
 		constructor(_app: unknown) {}
-		open() {}
-		close() {}
+		open() {
+			lastOpenedModal = this as unknown as { contentEl: MockElement; open: () => void; close: () => void };
+			(this as unknown as { onOpen?: () => void }).onOpen?.();
+		}
+		close() {
+			(this as unknown as { onClose?: () => void }).onClose?.();
+		}
 	},
 	TFile: MockFile,
 	TFolder: class {},
@@ -428,6 +449,191 @@ describe('TimelineBoardRenderer', () => {
 		);
 	});
 
+	it('should render collapse button with chevron-right, expand handle with chevron-left, and keep independent click/keyboard wiring', async () => {
+		const v1c1 = createMockFile('第1章.md', 'NovelA/第一卷/第1章.md');
+		const toggleCollapseSpy = vi.fn();
+		const toggleSortSpy = vi.fn();
+
+		const options: TimelineBoardOptions = {
+			app: mockApp,
+			plugin: mockPlugin,
+			container: container as unknown as HTMLElement,
+			files: [v1c1],
+			foreshadowingMap: new Map(),
+			currentBookPath: 'NovelA',
+			currentTimelineFilter: 'all',
+			onSaveStateChange: vi.fn(),
+			reloadBoard: vi.fn(),
+			getChapterEvents: vi.fn().mockReturnValue([]),
+			isUnscheduledDescending: false,
+			onToggleUnscheduledSort: toggleSortSpy,
+			isSidebarCollapsed: false,
+			onToggleSidebarCollapse: toggleCollapseSpy
+		};
+
+		await TimelineBoardRenderer.render(options);
+
+		// Collapse button in header
+		const collapseBtn = container.querySelector('.wn-timeline-sidebar-collapse-btn');
+		expect(collapseBtn).not.toBeNull();
+		expect(collapseBtn?.getAttribute('role')).toBe('button');
+		expect(collapseBtn?.getAttribute('tabindex')).toBe('0');
+		expect(collapseBtn?.getAttribute('aria-label')).toBe('corkboard.collapse-sidebar');
+		expect(collapseBtn?.getAttribute('data-icon')).toBe('chevron-right');
+		expect(setIcon).toHaveBeenCalledWith(collapseBtn, 'chevron-right');
+
+		// Separate expand handle in sidebar
+		const expandHandle = container.querySelector('.wn-timeline-sidebar-expand-handle');
+		expect(expandHandle).not.toBeNull();
+		expect(expandHandle?.getAttribute('role')).toBe('button');
+		expect(expandHandle?.getAttribute('tabindex')).toBe('0');
+		expect(expandHandle?.getAttribute('aria-label')).toBe('corkboard.expand-sidebar');
+		expect(expandHandle?.getAttribute('data-icon')).toBe('chevron-left');
+		expect(setIcon).toHaveBeenCalledWith(expandHandle, 'chevron-left');
+
+		// Click collapse button triggers onToggleSidebarCollapse with stopPropagation
+		const stopPropagationSpy = vi.fn();
+		collapseBtn?.onclick?.({ stopPropagation: stopPropagationSpy });
+		expect(toggleCollapseSpy).toHaveBeenCalledTimes(1);
+		expect(stopPropagationSpy).toHaveBeenCalledTimes(1);
+		expect(toggleSortSpy).not.toHaveBeenCalled();
+
+		// Keyboard Enter and Space on collapse button triggers onToggleSidebarCollapse
+		const preventDefaultSpy = vi.fn();
+		const stopPropagationKeySpy = vi.fn();
+		collapseBtn?.dispatchEvent('keydown', {
+			key: 'Enter',
+			preventDefault: preventDefaultSpy,
+			stopPropagation: stopPropagationKeySpy
+		});
+		expect(toggleCollapseSpy).toHaveBeenCalledTimes(2);
+		expect(preventDefaultSpy).toHaveBeenCalledTimes(1);
+		expect(stopPropagationKeySpy).toHaveBeenCalled();
+		expect(toggleSortSpy).not.toHaveBeenCalled();
+
+		collapseBtn?.dispatchEvent('keydown', {
+			key: ' ',
+			preventDefault: preventDefaultSpy,
+			stopPropagation: stopPropagationKeySpy
+		});
+		expect(toggleCollapseSpy).toHaveBeenCalledTimes(3);
+		expect(toggleSortSpy).not.toHaveBeenCalled();
+
+		// Click expand handle triggers onToggleSidebarCollapse
+		expandHandle?.onclick?.({ stopPropagation: stopPropagationSpy });
+		expect(toggleCollapseSpy).toHaveBeenCalledTimes(4);
+		expect(toggleSortSpy).not.toHaveBeenCalled();
+
+		// Keyboard Enter and Space on expand handle
+		expandHandle?.dispatchEvent('keydown', {
+			key: 'Enter',
+			preventDefault: preventDefaultSpy,
+			stopPropagation: stopPropagationKeySpy
+		});
+		expect(toggleCollapseSpy).toHaveBeenCalledTimes(5);
+
+		expandHandle?.dispatchEvent('keydown', {
+			key: ' ',
+			preventDefault: preventDefaultSpy,
+			stopPropagation: stopPropagationKeySpy
+		});
+		expect(toggleCollapseSpy).toHaveBeenCalledTimes(6);
+		expect(toggleSortSpy).not.toHaveBeenCalled();
+
+		// Sort button click remains independent: triggers toggleSortSpy, NOT toggleCollapseSpy
+		const sortToggle = container.querySelector('.wn-workbench-sort-toggle');
+		sortToggle?.onclick?.({ stopPropagation: stopPropagationSpy });
+		expect(toggleSortSpy).toHaveBeenCalledTimes(1);
+		expect(toggleCollapseSpy).toHaveBeenCalledTimes(6);
+	});
+
+	it('should add is-collapsed class to sidebar when isSidebarCollapsed is true and keep dropzone active', async () => {
+		const v1c1 = createMockFile('第1章.md', 'NovelA/第一卷/第1章.md');
+
+		const options: TimelineBoardOptions = {
+			app: mockApp,
+			plugin: mockPlugin,
+			container: container as unknown as HTMLElement,
+			files: [v1c1],
+			foreshadowingMap: new Map(),
+			currentBookPath: 'NovelA',
+			currentTimelineFilter: 'all',
+			onSaveStateChange: vi.fn(),
+			reloadBoard: vi.fn(),
+			getChapterEvents: vi.fn().mockReturnValue([]),
+			isSidebarCollapsed: true
+		};
+
+		await TimelineBoardRenderer.render(options);
+
+		const sideCol = container.querySelector('.wn-timeline-waterfall-sidebar');
+		expect(sideCol).not.toBeNull();
+		expect(sideCol?.hasClass('is-collapsed')).toBe(true);
+
+		// Dropzone remains configured
+		expect(sideCol?.listeners.has('dragover')).toBe(true);
+		expect(sideCol?.listeners.has('drop')).toBe(true);
+	});
+
+	it('should not add is-collapsed class when isSidebarCollapsed is false', async () => {
+		const v1c1 = createMockFile('第1章.md', 'NovelA/第一卷/第1章.md');
+
+		const options: TimelineBoardOptions = {
+			app: mockApp,
+			plugin: mockPlugin,
+			container: container as unknown as HTMLElement,
+			files: [v1c1],
+			foreshadowingMap: new Map(),
+			currentBookPath: 'NovelA',
+			currentTimelineFilter: 'all',
+			onSaveStateChange: vi.fn(),
+			reloadBoard: vi.fn(),
+			getChapterEvents: vi.fn().mockReturnValue([]),
+			isSidebarCollapsed: false
+		};
+
+		await TimelineBoardRenderer.render(options);
+
+		const sideCol = container.querySelector('.wn-timeline-waterfall-sidebar');
+		expect(sideCol).not.toBeNull();
+		expect(sideCol?.hasClass('is-collapsed')).toBe(false);
+	});
+
+	it('should preserve phone appearance and keep help-circle without desktop collapse controls when in phone mode', async () => {
+		(container as unknown as MockElement).mockIsPhone = true;
+
+		const v1c1 = createMockFile('第1章.md', 'NovelA/第一卷/第1章.md');
+
+		const options: TimelineBoardOptions = {
+			app: mockApp,
+			plugin: mockPlugin,
+			container: container as unknown as HTMLElement,
+			files: [v1c1],
+			foreshadowingMap: new Map(),
+			currentBookPath: 'NovelA',
+			currentTimelineFilter: 'all',
+			onSaveStateChange: vi.fn(),
+			reloadBoard: vi.fn(),
+			getChapterEvents: vi.fn().mockReturnValue([]),
+			isSidebarCollapsed: true
+		};
+
+		await TimelineBoardRenderer.render(options);
+
+		// Phone mode keeps help-circle iconSpan instead of desktop collapse button
+		expect(container.querySelector('.wn-timeline-sidebar-collapse-btn')).toBeNull();
+		expect(container.querySelector('.wn-timeline-sidebar-expand-handle')).toBeNull();
+
+		const helpCircle = container.querySelector('.wn-timeline-sidebar-icon');
+		expect(helpCircle).not.toBeNull();
+		expect(helpCircle?.getAttribute('data-icon')).toBe('help-circle');
+		expect(setIcon).toHaveBeenCalledWith(helpCircle, 'help-circle');
+
+		// Mobile drawer is not given desktop is-collapsed class
+		const sideCol = container.querySelector('.wn-timeline-waterfall-sidebar');
+		expect(sideCol?.hasClass('is-collapsed')).toBe(false);
+	});
+
 	it('should maintain same-node description element as sole scroll owner without creating nested textarea during event inline edit', async () => {
 		const options: TimelineBoardOptions = {
 			app: mockApp,
@@ -515,6 +721,10 @@ describe('TimelineBoardRenderer', () => {
 		expect(editingDesc.getAttribute('aria-multiline')).toBe('true');
 		expect(editingDesc.querySelector('textarea')).toBeNull();
 		expect(editingDesc.querySelector('.wn-corkboard-textarea')).toBeNull();
+		expect(editingDesc.hasClass('wn-sticky-note-paragraph-editor')).toBe(true);
+		const initialLines = editingDesc.querySelectorAll('.wn-sticky-note-editor-line');
+		expect(initialLines).toHaveLength(1);
+		expect(initialLines[0].hasClass('is-empty')).toBe(true);
 
 		// Test Chinese IME composition safety: Enter during IME should not trigger blur or save
 		editingDesc.dispatchEvent('compositionstart');
@@ -636,14 +846,27 @@ describe('TimelineBoardRenderer', () => {
 
 		const descEl = container.querySelector('.wn-timeline-item-desc') as unknown as MockElement;
 		expect(descEl).not.toBeNull();
-		// In display mode, text content contains the full multi-line description
-		expect(descEl.textContent).toContain('第一行事件记录');
-		expect(descEl.textContent).toContain('第三行关键转折点');
+		expect(descEl.hasClass('is-editing')).toBe(false);
+		expect(descEl.hasClass('wn-sticky-note-paragraph-editor')).toBe(false);
 
-		// Click into edit mode
+		// Display mode creates three line blocks for three-line description
+		const displayLines = descEl.querySelectorAll('.wn-sticky-note-editor-line');
+		expect(displayLines).toHaveLength(3);
+		expect(displayLines[0].textContent).toBe('第一行事件记录');
+		expect(displayLines[1].textContent).toBe('第二行事件细节');
+		expect(displayLines[2].textContent).toBe('第三行关键转折点');
+
+		// Click into edit mode on the same node
 		descEl.onclick?.({ stopPropagation: vi.fn() });
 		expect(descEl.querySelector('textarea')).toBeNull();
-		expect(descEl.textContent).toBe(multiLineDesc);
+		expect(descEl.hasClass('is-editing')).toBe(true);
+		expect(descEl.hasClass('wn-sticky-note-paragraph-editor')).toBe(true);
+		const lines = descEl.querySelectorAll('.wn-sticky-note-editor-line');
+		expect(lines).toHaveLength(3);
+		expect(lines[0].textContent).toBe('第一行事件记录');
+		expect(lines[1].textContent).toBe('第二行事件细节');
+		expect(lines[2].textContent).toBe('第三行关键转折点');
+		expect((descEl as unknown as { value: string }).value).toBe(multiLineDesc);
 
 		// Modify content and blur
 		descEl.textContent = multiLineDesc + '\n第四行新发展';
@@ -747,6 +970,47 @@ describe('TimelineBoardRenderer', () => {
 		expect(descEl.scrollTop).toBe(50);
 	});
 
+	it('renders the important star before delete in the timeline event action rail', async () => {
+		const options: TimelineBoardOptions = {
+			app: mockApp,
+			plugin: {
+				...mockPlugin,
+				timelineManager: {
+					...mockPlugin.timelineManager,
+					loadEntries: vi.fn().mockResolvedValue([
+						{
+							time: '第一年',
+							description: '关键事件',
+							items: [{ description: '关键事件', chapter: '', important: true }]
+						}
+					])
+				}
+			},
+			container: container as unknown as HTMLElement,
+			files: [],
+			foreshadowingMap: new Map(),
+			currentBookPath: 'NovelA',
+			currentTimelineFilter: 'all',
+			onSaveStateChange: vi.fn(),
+			reloadBoard: vi.fn(),
+			getChapterEvents: vi.fn().mockReturnValue([])
+		};
+
+		await TimelineBoardRenderer.render(options);
+
+		const descEl = container.querySelector('.wn-timeline-item-desc') as unknown as MockElement;
+		const descShell = container.querySelector('.wn-timeline-item-desc-shell') as unknown as MockElement;
+		const actionRail = descShell.querySelector('.wn-timeline-item-actions') as unknown as MockElement;
+		expect(descEl.hasClass('is-important')).toBe(true);
+		expect(descEl.hasClass('wn-card-is-important')).toBe(true);
+		expect(actionRail.parentElement).toBe(descShell);
+		expect(descEl.querySelector('.wn-timeline-item-actions')).toBeNull();
+		expect(actionRail.children).toHaveLength(2);
+		expect(actionRail.children[0].hasClass('wn-card-importance-btn')).toBe(true);
+		expect(actionRail.children[0].hasClass('is-important')).toBe(true);
+		expect(actionRail.children[1].hasClass('wn-timeline-item-delete-btn')).toBe(true);
+	});
+
 	it('should construct chapter reference index exactly once for multiple references during render', async () => {
 		const createIndexSpy = vi.spyOn(ChapterSorter, 'createReferenceIndex');
 
@@ -797,5 +1061,182 @@ describe('TimelineBoardRenderer', () => {
 			'NovelA',
 			expect.objectContaining({ eligibleChapters: [v1c1, v1c2, v2c1] })
 		);
+	});
+
+	describe('descending viewing order and index invariants', () => {
+		it('should render timeline nodes in descending order without mutating loaded entries array', async () => {
+			const rawEntries = [
+				{ time: '第一年', description: '事件1', items: [{ description: '事件1', chapter: '' }] },
+				{ time: '第二年', description: '事件2', items: [{ description: '事件2', chapter: '' }] }
+			];
+
+			const options: TimelineBoardOptions = {
+				app: mockApp,
+				plugin: {
+					...mockPlugin,
+					timelineManager: {
+						...mockPlugin.timelineManager,
+						loadEntries: vi.fn().mockResolvedValue(rawEntries)
+					}
+				},
+				container: container as unknown as HTMLElement,
+				files: [],
+				foreshadowingMap: new Map(),
+				currentBookPath: 'NovelA',
+				currentTimelineFilter: 'all',
+				isDescending: true,
+				onSaveStateChange: vi.fn(),
+				reloadBoard: vi.fn(),
+				getChapterEvents: vi.fn().mockReturnValue([])
+			};
+
+			await TimelineBoardRenderer.render(options);
+
+			const nodeTitles = container.querySelectorAll('.wn-timeline-node-time-text');
+			expect(nodeTitles).toHaveLength(2);
+			expect(nodeTitles[0].textContent).toBe('第二年');
+			expect(nodeTitles[1].textContent).toBe('第一年');
+
+			// Base entries array must not be mutated
+			expect(rawEntries[0].time).toBe('第一年');
+			expect(rawEntries[1].time).toBe('第二年');
+		});
+
+		it('should resolve original index from unmodified allEntries when editing or deleting in descending order', async () => {
+			const entry0 = { time: '第一年', description: '描述1', items: [{ description: '描述1', chapter: '' }] };
+			const entry1 = { time: '第二年', description: '描述2', items: [{ description: '描述2', chapter: '' }] };
+			const rawEntries = [entry0, entry1];
+
+			const deleteEntrySpy = vi.fn().mockResolvedValue('');
+			const updateEntrySpy = vi.fn().mockResolvedValue('');
+
+			const options: TimelineBoardOptions = {
+				app: mockApp,
+				plugin: {
+					...mockPlugin,
+					timelineManager: {
+						...mockPlugin.timelineManager,
+						loadEntries: vi.fn().mockResolvedValue(rawEntries),
+						deleteEntry: deleteEntrySpy,
+						updateEntry: updateEntrySpy
+					}
+				},
+				container: container as unknown as HTMLElement,
+				files: [],
+				foreshadowingMap: new Map(),
+				currentBookPath: 'NovelA',
+				currentTimelineFilter: 'all',
+				isDescending: true,
+				onSaveStateChange: vi.fn(),
+				reloadBoard: vi.fn(),
+				getChapterEvents: vi.fn().mockReturnValue([])
+			};
+
+			await TimelineBoardRenderer.render(options);
+
+			// First displayed node is entry1 ("第二年", original index 1)
+			const deleteBtns = container.querySelectorAll('.wn-timeline-item-delete-btn');
+			expect(deleteBtns).toHaveLength(2);
+
+			// Click delete on first displayed node (original index 1)
+			deleteBtns[0].onclick?.({ stopPropagation: vi.fn() });
+			expect(lastOpenedModal).not.toBeNull();
+			const confirmBtn = lastOpenedModal?.contentEl.querySelector('.mod-warning') as unknown as MockElement;
+			expect(confirmBtn).not.toBeNull();
+			confirmBtn.onclick?.();
+
+			// deleteEntry must be called with originalIndex = 1
+			expect(deleteEntrySpy).toHaveBeenCalledWith(1, 'NovelA');
+
+			// Now test inline edit on second displayed node (entry0 "第一年", original index 0)
+			const descEls = container.querySelectorAll('.wn-timeline-item-desc');
+			expect(descEls).toHaveLength(2);
+			const descEl0 = descEls[1] as unknown as MockElement; // second displayed node = entry0
+			descEl0.onclick?.({ stopPropagation: vi.fn() });
+			descEl0.textContent = '修改后的第一年描述';
+			descEl0.onblur?.();
+
+			// updateEntry must be called with originalIndex = 0
+			expect(updateEntrySpy).toHaveBeenCalledWith(0, expect.objectContaining({ time: '第一年' }), 'NovelA');
+		});
+
+		it('should render adjacent chapter in descending gap between nodes', async () => {
+			const chap1 = createMockFile('第1章.md', 'NovelA/第1章.md');
+
+			const rawEntries = [
+				{ time: '第一年', description: '描述1', items: [{ description: '描述1', chapter: '第1章' }] },
+				{ time: '第二年', description: '描述2', items: [{ description: '描述2', chapter: '第1章' }] }
+			];
+
+			const options: TimelineBoardOptions = {
+				app: mockApp,
+				plugin: {
+					...mockPlugin,
+					timelineManager: {
+						...mockPlugin.timelineManager,
+						loadEntries: vi.fn().mockResolvedValue(rawEntries)
+					}
+				},
+				container: container as unknown as HTMLElement,
+				files: [chap1],
+				foreshadowingMap: new Map(),
+				currentBookPath: 'NovelA',
+				currentTimelineFilter: 'all',
+				isDescending: true,
+				onSaveStateChange: vi.fn(),
+				reloadBoard: vi.fn(),
+				getChapterEvents: vi.fn().mockReturnValue([])
+			};
+
+			(CorkboardGridRenderer.render as ReturnType<typeof vi.fn>).mockClear();
+			await TimelineBoardRenderer.render(options);
+
+			// In descending order, gap is between 第二年 and 第一年
+			expect(CorkboardGridRenderer.render).toHaveBeenCalledWith(
+				expect.objectContaining({
+					files: [chap1],
+					currentBookPath: 'NovelA'
+				})
+			);
+		});
+
+		it('should associate multi-event non-adjacent chapters with the first displayed node in descending view', async () => {
+			const chap1 = createMockFile('第1章.md', 'NovelA/第1章.md');
+
+			const rawEntries = [
+				{ time: '第一年', description: '描述1', items: [{ description: '描述1', chapter: '第1章' }] },
+				{ time: '第二年', description: '描述2', items: [{ description: '描述2', chapter: '' }] },
+				{ time: '第三年', description: '描述3', items: [{ description: '描述3', chapter: '第1章' }] }
+			];
+
+			const options: TimelineBoardOptions = {
+				app: mockApp,
+				plugin: {
+					...mockPlugin,
+					timelineManager: {
+						...mockPlugin.timelineManager,
+						loadEntries: vi.fn().mockResolvedValue(rawEntries)
+					}
+				},
+				container: container as unknown as HTMLElement,
+				files: [chap1],
+				foreshadowingMap: new Map(),
+				currentBookPath: 'NovelA',
+				currentTimelineFilter: 'all',
+				isDescending: true,
+				onSaveStateChange: vi.fn(),
+				reloadBoard: vi.fn(),
+				getChapterEvents: vi.fn().mockReturnValue([])
+			};
+
+			(CorkboardGridRenderer.render as ReturnType<typeof vi.fn>).mockClear();
+			await TimelineBoardRenderer.render(options);
+
+			// In descending view, 第三年 is the first displayed node among [第三年, 第二年, 第一年]
+			// Non-adjacent chapter is rendered in first displayed node
+			const calls = (CorkboardGridRenderer.render as ReturnType<typeof vi.fn>).mock.calls;
+			const cardCall = calls.find(c => (c[0].files as TFile[]).includes(chap1));
+			expect(cardCall).toBeDefined();
+		});
 	});
 });

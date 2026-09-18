@@ -7,6 +7,7 @@ import type { ForeshadowingSettings } from './foreshadowing';
 import type { TaskSettings } from './task';
 import type { NovelInfoSettings } from './homepage';
 import type { ProofreadingSettings } from './proofreading';
+import type { Locale } from '../i18n';
 
 /** 排版功能相关设置 */
 export interface TypographySettings {
@@ -168,6 +169,8 @@ export interface ImmersiveModeSettings {
 	immersiveShowSessionWords: boolean;
 	/** 数据仪表盘：是否显示任务进度 */
 	immersiveShowTaskProgress: boolean;
+	/** 数据仪表盘：是否显示当前时间 */
+	immersiveShowCurrentTime: boolean;
 
 	/** 是否隐藏笔记属性面板 */
 	immersiveHideProperties: boolean;
@@ -185,6 +188,11 @@ export interface ImmersiveModeSettings {
 	typewriterCenterOffset: number;
 	/** 打字机模式未聚焦行淡化不透明度 (0.1 到 1.0) */
 	typewriterUnfocusedOpacity: number;
+
+	/** 是否启用番茄钟提醒 */
+	pomodoroEnabled: boolean;
+	/** 番茄钟提醒间隔 (分钟) */
+	pomodoroInterval: number;
 }
 
 /** 普通编辑器打字机设置 */
@@ -228,7 +236,7 @@ export interface ObsSettings {
  */
 export interface AccurateCountSettings {
 	/** 界面语言 */
-	language: 'zh-CN' | 'en' | 'es' | 'auto';
+	language: Locale | 'auto';
 	/** 字数统计方式 */
 	wordCountMethod: 'webnovel' | 'standard' | 'obsidian';
 	/** 默认目标字数 */

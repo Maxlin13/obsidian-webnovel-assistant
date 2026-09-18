@@ -5,11 +5,15 @@ import type { CharacterManager, LoreEntry } from '../../services/CharacterManage
 import { cleanLoreHeading } from '../../services/CharacterManager';
 import { smartLocateAndHighlight } from '../../utils/leaf';
 import { injectSoftBreakIndentPlaceholders } from '../../utils/softBreakIndent';
+import { createCardImportanceButton } from './CardImportanceButton';
+import { createStickyNoteParagraphEditor, setCaretPosition } from './StickyNoteParagraphEditor';
 
 export interface LoreCardRendererPlugin {
 	app: App;
 	settings: Pick<AccurateCountSettings, 'lorePopoverCollapse'>;
-	characterManager: Pick<CharacterManager, 'getLoreContent' | 'updateLoreContent'>;
+	characterManager: Pick<CharacterManager, 'getLoreContent' | 'updateLoreContent'> & {
+		toggleLoreImportance?: (entry: LoreEntry) => Promise<boolean>;
+	};
 }
 
 export class LoreCardRenderer {
@@ -21,7 +25,10 @@ export class LoreCardRenderer {
 
 		if (aliases.length === 0) return;
 
-		const badgesContainer = header.createDiv({ cls: 'wn-lore-card-badges is-measuring' });
+		const starBtn = header.querySelector('.wn-card-importance-btn');
+		const badgesContainer = starBtn
+			? header.insertBefore(createDiv({ cls: 'wn-lore-card-badges is-measuring' }), starBtn)
+			: header.createDiv({ cls: 'wn-lore-card-badges is-measuring' });
 		const aliasBadges = aliases.map(alias =>
 			badgesContainer.createSpan({ cls: 'wn-lore-card-badge', text: alias })
 		);
@@ -130,9 +137,10 @@ export class LoreCardRenderer {
 			dragDataMimeType?: string;
 			onTitleClick?: () => void;
 			hideEditButton?: boolean;
+			hideImportanceButton?: boolean;
 		} = {}
 	): Promise<void> {
-		const card = container.createDiv({ cls: 'wn-lore-card' });
+		const card = container.createDiv({ cls: `wn-lore-card${entry.important ? ' is-important' : ''}` });
 		if (options.draggable) {
 			card.setAttribute('draggable', 'true');
 			card.setAttribute('data-lore-heading', entry.heading);
@@ -200,12 +208,10 @@ export class LoreCardRenderer {
 
 				body.addClass('is-editing');
 				const editorContainer = body.createDiv({ cls: 'wn-lore-card-editor' });
-				const textarea = editorContainer.createEl('textarea', { cls: 'wn-lore-card-textarea' });
-				
 				const rawContent = await plugin.characterManager.getLoreContent(entry);
-				textarea.value = rawContent;
+				const editor = createStickyNoteParagraphEditor(editorContainer, rawContent, 'wn-lore-card-textarea');
 
-				const ownerWindow = textarea.ownerDocument?.defaultView ?? null;
+				const ownerWindow = editor.ownerDocument?.defaultView ?? null;
 				const scheduleLayout = (cb: () => void) => {
 					if (ownerWindow?.requestAnimationFrame) {
 						ownerWindow.requestAnimationFrame(cb);
@@ -217,12 +223,12 @@ export class LoreCardRenderer {
 				};
 
 				scheduleLayout(() => {
-					if (!textarea.isConnected) return;
+					if (!editor.isConnected) return;
 					const roughCharIndex = Math.floor(rawContent.length * scrollRatio);
-					textarea.focus({ preventScroll: true });
-					textarea.setSelectionRange(roughCharIndex, roughCharIndex);
-					const maxTextareaScroll = Math.max(0, textarea.scrollHeight - textarea.clientHeight);
-					textarea.scrollTop = Math.round(scrollRatio * maxTextareaScroll);
+					editor.focus({ preventScroll: true });
+					setCaretPosition(editor, roughCharIndex);
+					const maxEditorScroll = Math.max(0, editor.scrollHeight - editor.clientHeight);
+					editor.scrollTop = Math.round(scrollRatio * maxEditorScroll);
 				});
 
 				let isSaving = false;
@@ -238,7 +244,7 @@ export class LoreCardRenderer {
 
 				const performSave = async () => {
 					if (isSaving || isCancelled) return;
-					const newVal = textarea.value;
+					const newVal = editor.value;
 					if (newVal !== rawContent) {
 						isSaving = true;
 						await plugin.characterManager.updateLoreContent(entry, newVal);
@@ -252,11 +258,11 @@ export class LoreCardRenderer {
 					}
 				};
 
-				textarea.addEventListener('blur', () => {
+				editor.addEventListener('blur', () => {
 					void performSave();
 				});
 
-				textarea.addEventListener('keydown', (e) => {
+				editor.addEventListener('keydown', (e) => {
 					if (e.key === 'Escape') {
 						e.preventDefault();
 						isCancelled = true;
@@ -264,6 +270,18 @@ export class LoreCardRenderer {
 					}
 				});
 			};
+		}
+
+		if (!options.hideImportanceButton && plugin.characterManager.toggleLoreImportance) {
+			createCardImportanceButton({
+				container: header,
+				isImportant: !!entry.important,
+				cardEl: card,
+				onToggle: async (nextState) => {
+					await plugin.characterManager.toggleLoreImportance!(entry);
+					entry.important = nextState;
+				}
+			});
 		}
 
 		// Body area
@@ -319,9 +337,9 @@ export class LoreCardRenderer {
 					const aliasMatch = rawChunk.match(/^(?:\*\*|__)?(?:别名|Alias)(?:\*\*|__)?\s*[:：]\s*([^\n]+)/im);
 					if (aliasMatch && aliasMatch[1]) {
 						aliases = aliasMatch[1].split(/[,，、/|;；]/).map(s => s.trim()).filter(Boolean);
-						chunkToRender = rawChunk.replace(aliasMatch[0], '').trim();
+						chunkToRender = rawChunk.replace(aliasMatch[0], '').replace(/<!--\s*wn-important\s*-->\r?\n?/g, '').trim();
 					} else {
-						chunkToRender = rawChunk.trim();
+						chunkToRender = rawChunk.replace(/<!--\s*wn-important\s*-->\r?\n?/g, '').trim();
 					}
 				}
 			}
@@ -372,7 +390,7 @@ export class LoreCardRenderer {
 					}
 				}
 				// 从渲染内容中移除别名声明行，避免与顶部 badges 重复
-				chunkToRender = bodyText.replace(/^(?:\*\*|__)?(?:别名|Alias)(?:\*\*|__)?\s*[:：]\s*[^\n]+\r?\n?/gim, '').trim();
+				chunkToRender = bodyText.replace(/^(?:\*\*|__)?(?:别名|Alias)(?:\*\*|__)?\s*[:：]\s*[^\n]+\r?\n?/gim, '').replace(/<!--\s*wn-important\s*-->\r?\n?/g, '').trim();
 			}
 
 			loadingEl.remove();

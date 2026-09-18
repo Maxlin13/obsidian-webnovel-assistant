@@ -230,8 +230,12 @@ export class WorkbenchView extends ItemView {
     private pendingFilterFocus: { mode: 'default' | 'lore' | 'foreshadowing' | 'journey'; start: number; end: number } | null = null;
     private readonly filterIndex: WorkbenchFilterIndex;
     private isDescending: boolean = false;
+    private isChapterImportantOnly: boolean = false;
+    private isForeshadowingImportantOnly: boolean = false;
     private isTimelineUnscheduledDescending: boolean = false;
     private isJourneyDescending: boolean = true;
+    private isTimelineDescending: boolean = false;
+    private isTimelineSidebarCollapsed: boolean = false;
 
     constructor(leaf: WorkspaceLeaf, plugin: WorkbenchViewPlugin) {
         super(leaf);
@@ -241,6 +245,12 @@ export class WorkbenchView extends ItemView {
         // 监听 timeline 筛选事件
         this.registerEvent(this.app.workspace.on('timeline-filter-changed', (filter: string) => {
             this.currentTimelineFilter = filter;
+            void this.reloadBoard();
+        }));
+
+        // 监听 timeline 排序变化事件
+        this.registerEvent(this.app.workspace.on('timeline-order-changed', (isDescending: boolean) => {
+            this.isTimelineDescending = isDescending;
             void this.reloadBoard();
         }));
 
@@ -731,9 +741,36 @@ export class WorkbenchView extends ItemView {
         clearButton.title = t('corkboard.filter-clear');
         setIcon(clearButton, 'x');
 
+        const filterActions = (mode === 'default' || mode === 'foreshadowing' || mode === 'journey')
+            ? bar.createDiv('wn-workbench-filter-actions')
+            : null;
+
+        if (mode === 'default' || mode === 'foreshadowing') {
+            const isImportantOnly = mode === 'default' ? this.isChapterImportantOnly : this.isForeshadowingImportantOnly;
+            const importantToggle = filterActions!.createEl('button', {
+                cls: `clickable-icon wn-workbench-sort-toggle wn-workbench-filter-important-toggle${isImportantOnly ? ' is-important' : ''}`
+            });
+            importantToggle.type = 'button';
+            importantToggle.setAttr('aria-pressed', isImportantOnly ? 'true' : 'false');
+            importantToggle.setAttr('aria-label', t('corkboard.filter-important-only'));
+            const importantIcon = importantToggle.createSpan({ cls: 'wn-card-importance-icon' });
+            importantIcon.setAttr('aria-hidden', 'true');
+            setIcon(importantIcon, 'star');
+
+            const toggleImportant = () => {
+                if (mode === 'default') {
+                    this.isChapterImportantOnly = !this.isChapterImportantOnly;
+                } else {
+                    this.isForeshadowingImportantOnly = !this.isForeshadowingImportantOnly;
+                }
+                this.currentRenderId++;
+                void this.reloadBoard();
+            };
+            importantToggle.onclick = toggleImportant;
+        }
 
         if (mode === 'default' || mode === 'journey') {
-            const sortToggle = bar.createDiv('clickable-icon wn-workbench-sort-toggle');
+            const sortToggle = filterActions!.createDiv('clickable-icon wn-workbench-sort-toggle');
             sortToggle.setAttr('role', 'button');
             sortToggle.setAttr('tabindex', '0');
             const isDesc = mode === 'journey' ? this.isJourneyDescending : this.isDescending;
@@ -1145,14 +1182,24 @@ export class WorkbenchView extends ItemView {
             const newChapterBtn = buttonsContainer.createDiv({ cls: 'wn-corkboard-new-chapter-btn' });
             newChapterBtn.textContent = t('corkboard.new-chapter');
             newChapterBtn.onclick = () => {
-                const chapterFolder = getLatestChapterFolderPath(this.currentBookPath || '/', files);
-                const siblingFiles = files.filter((file: TFile) => file.parent?.path === chapterFolder);
-                const namingFiles = siblingFiles.length > 0 ? siblingFiles : files;
+                const creationFiles = getDeterministicChapterDisplayOrder(files, {
+                    currentBookPath: this.currentBookPath || '',
+                    isDescending: false,
+                    // Creation needs semantic volume/chapter order even when the board follows native file ordering.
+                    enableSmartChapterSort: true,
+                    customSortOrder: this.plugin.settings.customSortOrder
+                });
+                const chapterFolder = getLatestChapterFolderPath(this.currentBookPath || '/', creationFiles);
+                const normalizedTarget = chapterFolder === '/' ? '/' : chapterFolder.replace(/\/+$/, '');
+                const siblingFiles = creationFiles.filter((file: TFile) => {
+                    const parentPath = (!file.parent?.path || file.parent.path === '/') ? '/' : file.parent.path.replace(/\/+$/, '');
+                    return parentPath === normalizedTarget;
+                });
                 let defaultPrefix = '01 ';
-                if (namingFiles.length > 0) {
-                    const siblingNames = namingFiles.map((f: TFile) => f.basename);
-                    for (let i = namingFiles.length - 1; i >= 0; i--) {
-                        const nextName = ChapterSorter.getNextChapterName(namingFiles[i].basename, siblingNames);
+                if (siblingFiles.length > 0) {
+                    const siblingNames = siblingFiles.map((f: TFile) => f.basename);
+                    for (let i = siblingFiles.length - 1; i >= 0; i--) {
+                        const nextName = ChapterSorter.getNextChapterName(siblingFiles[i].basename, siblingNames);
                         if (nextName) {
                             defaultPrefix = nextName.replace(/\.md$/, '').trimEnd() + ' ';
                             break;
@@ -1238,8 +1285,14 @@ export class WorkbenchView extends ItemView {
                 enableSmartChapterSort: this.plugin.settings.enableSmartChapterSort,
                 customSortOrder: this.plugin.settings.customSortOrder
             });
+            const candidateFiles = this.isChapterImportantOnly
+                ? displayFiles.filter(file => {
+                    const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter;
+                    return Boolean(frontmatter?.important === true || frontmatter?.['重要'] === true);
+                })
+                : displayFiles;
             filteredChapterFiles = await this.filterIndex.filterChapters(
-                displayFiles,
+                candidateFiles,
                 this.chapterFilterQuery,
                 (file) => {
                     const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter;
@@ -1279,20 +1332,17 @@ export class WorkbenchView extends ItemView {
             }
             if (this.currentRenderId !== renderId || this.isClosed) return;
 
-            const fQuery = this.foreshadowingFilterQuery.trim().toLowerCase();
+            const fQuery = this.foreshadowingFilterQuery;
             const tagFilter = this.currentForeshadowingTagFilter;
-            let matchedForeshadowingCount = foreshadowingEntriesList.length;
-            if (fQuery || (tagFilter && tagFilter !== 'all')) {
-                matchedForeshadowingCount = foreshadowingEntriesList.filter(entry => {
-                    if (tagFilter && tagFilter !== 'all' && !entry.tags.includes(tagFilter)) return false;
-                    if (!fQuery) return true;
-                    if (entry.description.toLowerCase().includes(fQuery)) return true;
-                    if (entry.tags.some(t => t.toLowerCase().includes(fQuery))) return true;
-                    if (entry.contents.some(c => c.text.toLowerCase().includes(fQuery) || (c.source && c.source.toLowerCase().includes(fQuery)))) return true;
-                    if (entry.recoveryLogs && entry.recoveryLogs.some(l => (l.note && l.note.toLowerCase().includes(fQuery)) || (l.quote && l.quote.toLowerCase().includes(fQuery)) || l.file.toLowerCase().includes(fQuery))) return true;
-                    return false;
-                }).length;
-            }
+            const onlyImportant = this.isForeshadowingImportantOnly;
+            const hasFilter = Boolean(fQuery.trim().length > 0 || (tagFilter && tagFilter !== 'all') || onlyImportant);
+            const matchedForeshadowingCount = hasFilter
+                ? ForeshadowingBoardRenderer.filterEntries(foreshadowingEntriesList, {
+                    query: fQuery,
+                    tagFilter,
+                    onlyImportant
+                }).length
+                : foreshadowingEntriesList.length;
 
             this.renderFilterBar(
                 header,
@@ -1331,12 +1381,19 @@ export class WorkbenchView extends ItemView {
                     foreshadowingMap,
                     currentBookPath: this.currentBookPath || '',
                     currentTimelineFilter: this.currentTimelineFilter,
+                    isDescending: this.isTimelineDescending,
                     onSaveStateChange: (isSaving) => { this.isSavingMetadata = isSaving; },
                     reloadBoard: () => { void this.reloadBoard(); },
                     getChapterEvents: (file, fallbackMap) => this.getChapterEvents(file, fallbackMap),
                     isUnscheduledDescending: this.isTimelineUnscheduledDescending,
                     onToggleUnscheduledSort: () => {
                         this.isTimelineUnscheduledDescending = !this.isTimelineUnscheduledDescending;
+                        this.currentRenderId++;
+                        void this.reloadBoard();
+                    },
+                    isSidebarCollapsed: this.isTimelineSidebarCollapsed,
+                    onToggleSidebarCollapse: () => {
+                        this.isTimelineSidebarCollapsed = !this.isTimelineSidebarCollapsed;
                         this.currentRenderId++;
                         void this.reloadBoard();
                     }
@@ -1362,6 +1419,7 @@ export class WorkbenchView extends ItemView {
                     foreshadowingFile: foreshadowingFileObj,
                     query: this.foreshadowingFilterQuery,
                     currentForeshadowingTagFilter: this.currentForeshadowingTagFilter,
+                    onlyImportant: this.isForeshadowingImportantOnly,
                     currentBookPath: this.currentBookPath || '',
                     reloadBoard: () => { void this.reloadBoard(); }
                 });
@@ -1383,7 +1441,7 @@ export class WorkbenchView extends ItemView {
                     isDescending: this.isJourneyDescending
                 });
             } else if (this.sortMode === 'default') {
-                if (filteredChapterFiles.length === 0 && this.chapterFilterQuery.trim().length > 0) {
+                if (filteredChapterFiles.length === 0 && (this.chapterFilterQuery.trim().length > 0 || this.isChapterImportantOnly)) {
                     buffer.createDiv({ cls: 'wn-corkboard-empty-msg', text: t('corkboard.filter-no-results') });
                 } else {
                     this.renderOrderedBoard(buffer, filteredChapterFiles, foreshadowingMap);
