@@ -14,6 +14,14 @@ export interface TypewriterExtensionPlugin {
 const ALLOWED_USER_EVENTS = /^(select|input|delete|undo|redo)(\..+)?$/;
 const POINTER_SELECTION = /^(select\.pointer)$/;
 
+// 编辑器扩展重建时，可能仍沿用同一个 sizer 元素。
+// 将样式归属和原始值保存在实例之外，避免扩展重建后丢失恢复依据。
+const sizerPadding = new WeakMap<HTMLElement, {
+	top: string; bottom: string; topPriority: string; bottomPriority: string;
+	appliedTop: string; appliedBottom: string;
+	appliedTopPriority: string; appliedBottomPriority: string;
+}>();
+
 function isUserEventAllowed(event: string): boolean {
 	return ALLOWED_USER_EVENTS.test(event) && !POINTER_SELECTION.test(event);
 }
@@ -52,7 +60,6 @@ export function createTypewriterExtension(plugin: TypewriterExtensionPlugin): Ex
 		private isPointerDown = false;
 		private isManualScrolling = false;
 		private gestureScrolled = false;
-		private pendingClickSelection = false;
 		private hasInitialCentered = false;
 		private rafId: number | null = null;
 		private viewportRestoreRafId: number | null = null;
@@ -165,7 +172,35 @@ export function createTypewriterExtension(plugin: TypewriterExtensionPlugin): Ex
 					}
 
 					if (sizer) {
-						if (sizer.style?.paddingTop !== targetTop) {
+						let owned = sizerPadding.get(sizer);
+						const currentTop = sizer.style?.paddingTop ?? '';
+						const currentTopPriority = sizer.style?.getPropertyPriority?.('padding-top') ?? '';
+						const currentBottom = sizer.style?.paddingBottom ?? '';
+						const currentBottomPriority = sizer.style?.getPropertyPriority?.('padding-bottom') ?? '';
+
+						if (!owned) {
+							owned = {
+								top: currentTop, bottom: currentBottom,
+								topPriority: currentTopPriority, bottomPriority: currentBottomPriority,
+								appliedTop: targetTop, appliedBottom: targetBottom,
+								appliedTopPriority: '', appliedBottomPriority: ''
+							};
+							sizerPadding.set(sizer, owned);
+						} else {
+							if (currentTop !== owned.appliedTop || currentTopPriority !== owned.appliedTopPriority) {
+								owned.top = currentTop;
+								owned.topPriority = currentTopPriority;
+							}
+							if (currentBottom !== owned.appliedBottom || currentBottomPriority !== owned.appliedBottomPriority) {
+								owned.bottom = currentBottom;
+								owned.bottomPriority = currentBottomPriority;
+							}
+						}
+
+						if (sizer.style?.paddingTop !== targetTop || currentTopPriority !== '') {
+							if (currentTopPriority !== '') {
+								sizer.style?.removeProperty?.('padding-top');
+							}
 							if (typeof sizer.setCssStyles === 'function') {
 								sizer.setCssStyles({ paddingTop: targetTop });
 							} else if (typeof sizer.style?.setProperty === 'function') {
@@ -175,7 +210,10 @@ export function createTypewriterExtension(plugin: TypewriterExtensionPlugin): Ex
 							}
 							spacerChanged = true;
 						}
-						if (sizer.style?.paddingBottom !== targetBottom) {
+						if (sizer.style?.paddingBottom !== targetBottom || currentBottomPriority !== '') {
+							if (currentBottomPriority !== '') {
+								sizer.style?.removeProperty?.('padding-bottom');
+							}
 							if (typeof sizer.setCssStyles === 'function') {
 								sizer.setCssStyles({ paddingBottom: targetBottom });
 							} else if (typeof sizer.style?.setProperty === 'function') {
@@ -185,6 +223,10 @@ export function createTypewriterExtension(plugin: TypewriterExtensionPlugin): Ex
 							}
 							spacerChanged = true;
 						}
+						owned.appliedTop = targetTop;
+						owned.appliedTopPriority = sizer.style?.getPropertyPriority?.('padding-top') ?? '';
+						owned.appliedBottom = targetBottom;
+						owned.appliedBottomPriority = sizer.style?.getPropertyPriority?.('padding-bottom') ?? '';
 					}
 				}
 			} else {
@@ -200,23 +242,24 @@ export function createTypewriterExtension(plugin: TypewriterExtensionPlugin): Ex
 					this.view.dom.style.removeProperty('--wn-typewriter-padding-bottom');
 					spacerChanged = true;
 				}
-				if (sizer) {
-					if (sizer.style?.paddingTop) {
-						if (typeof sizer.setCssStyles === 'function') {
-							sizer.setCssStyles({ paddingTop: '' });
+				const owned = sizer && sizerPadding.get(sizer);
+				if (sizer && owned) {
+					// 仅恢复本扩展接管且仍与最近设置值一致的留白，避免覆盖其他组件后续的修改。
+					for (const [key, property, original, priority, applied, appliedPriority] of [
+						['paddingTop', 'padding-top', owned.top, owned.topPriority, owned.appliedTop, owned.appliedTopPriority],
+						['paddingBottom', 'padding-bottom', owned.bottom, owned.bottomPriority, owned.appliedBottom, owned.appliedBottomPriority]
+					] as const) {
+						const currentPriority = sizer.style?.getPropertyPriority?.(property) ?? '';
+						if (sizer.style[key] !== applied || currentPriority !== appliedPriority) continue;
+						if (original && typeof sizer.style.setProperty === 'function') {
+							sizer.style.setProperty(property, original, priority);
+						} else {
+							sizer.style.removeProperty(property);
+							sizer.style[key] = original;
 						}
-						sizer.style.removeProperty('padding-top');
-						Reflect.set(sizer.style, 'paddingTop', '');
 						spacerChanged = true;
 					}
-					if (sizer.style?.paddingBottom) {
-						if (typeof sizer.setCssStyles === 'function') {
-							sizer.setCssStyles({ paddingBottom: '' });
-						}
-						sizer.style.removeProperty('padding-bottom');
-						Reflect.set(sizer.style, 'paddingBottom', '');
-						spacerChanged = true;
-					}
+					sizerPadding.delete(sizer);
 				}
 			}
 
@@ -234,11 +277,11 @@ export function createTypewriterExtension(plugin: TypewriterExtensionPlugin): Ex
 			this.releaseViewportFreeze();
 			this.isPointerDown = true;
 			this.gestureScrolled = false;
-			this.pendingClickSelection = false;
 			this.cancelPendingCenter();
 		};
 
 		private onTouchMove = (): void => {
+			this.releaseViewportFreeze();
 			this.isManualScrolling = true;
 			this.gestureScrolled = true;
 			this.cancelPendingCenter();
@@ -304,7 +347,6 @@ export function createTypewriterExtension(plugin: TypewriterExtensionPlugin): Ex
 				this.isPointerDown = true;
 				this.isManualScrolling = true;
 				this.gestureScrolled = true;
-				this.pendingClickSelection = false;
 				this.cancelPendingCenter();
 				return;
 			}
@@ -312,7 +354,6 @@ export function createTypewriterExtension(plugin: TypewriterExtensionPlugin): Ex
 			this.releaseViewportFreeze();
 			this.isPointerDown = true;
 			this.gestureScrolled = false;
-			this.pendingClickSelection = false;
 			this.cancelPendingCenter();
 		};
 
@@ -320,6 +361,10 @@ export function createTypewriterExtension(plugin: TypewriterExtensionPlugin): Ex
 			if (this.isSearchNavigationActive()) {
 				this.releaseViewportFreeze();
 				this.isManualScrolling = false;
+				return;
+			}
+			if (this.isManualScrolling || this.isPointerDown) {
+				this.releaseViewportFreeze();
 				return;
 			}
 			if (this.frozenScrollTop !== null) {
@@ -337,18 +382,15 @@ export function createTypewriterExtension(plugin: TypewriterExtensionPlugin): Ex
 			if (!wasPointerDown) return;
 
 			if (this.gestureScrolled) {
-				this.pendingClickSelection = false;
 				return;
 			}
 
 			const activeEl = this.ownerDocument.activeElement;
 			if (this.isHeaderOrMetadataElement(activeEl)) {
-				this.pendingClickSelection = false;
 				return;
 			}
 
 			if (this.view.state.selection.main.empty && this.isTypewriterActive()) {
-				this.pendingClickSelection = false;
 				this.releaseViewportFreeze();
 				this.isManualScrolling = false;
 				this.scheduleCenter(this.view);
@@ -359,6 +401,7 @@ export function createTypewriterExtension(plugin: TypewriterExtensionPlugin): Ex
 			if (!this.isTypewriterActive() || !this.view.scrollDOM) return;
 			const related = (evt?.relatedTarget ?? null) as Element | null;
 			if (this.isSearchNavigationActive(related)) return;
+			if (this.isManualScrolling || this.isPointerDown) return;
 			if (this.frozenScrollTop === null) {
 				this.frozenScrollTop = this.view.scrollDOM.scrollTop;
 			}
@@ -382,6 +425,10 @@ export function createTypewriterExtension(plugin: TypewriterExtensionPlugin): Ex
 		};
 
 		private restoreFrozenViewport(): void {
+			if (!this.isTypewriterActive()) {
+				this.releaseViewportFreeze();
+				return;
+			}
 			if (this.frozenScrollTop === null || !this.view.scrollDOM) return;
 			if (Math.abs(this.view.scrollDOM.scrollTop - this.frozenScrollTop) > 0.5) {
 				this.view.scrollDOM.scrollTop = this.frozenScrollTop;
@@ -491,21 +538,7 @@ export function createTypewriterExtension(plugin: TypewriterExtensionPlugin): Ex
 
 		update(update: ViewUpdate) {
 			const { spacerChanged, positioningChanged } = this.syncDomState();
-			const isSearchNavigation = this.isSearchNavigationActive();
-			if (positioningChanged || isSearchNavigation) {
-				this.pendingPositioningRefresh = positioningChanged;
-				this.releaseViewportFreeze();
-				if (isSearchNavigation) {
-					this.isManualScrolling = false;
-				}
-			} else {
-				if (this.frozenScrollTop === null && this.view.scrollDOM && !this.isEditorActiveAndFocused(update.view)) {
-					this.frozenScrollTop = this.view.scrollDOM.scrollTop;
-				}
-				this.restoreFrozenViewport();
-			}
 			this.decorations = this.buildDecorations(update.view);
-
 			// 仅在当前模式下打字机功能开启时生效
 			if (!this.isTypewriterActive()) {
 				this.hasInitialCentered = false;
@@ -514,16 +547,26 @@ export function createTypewriterExtension(plugin: TypewriterExtensionPlugin): Ex
 				this.releaseViewportFreeze();
 				return;
 			}
+			const isSearchNavigation = this.isSearchNavigationActive();
+			if (positioningChanged || isSearchNavigation) {
+				this.pendingPositioningRefresh = positioningChanged;
+				this.releaseViewportFreeze();
+				if (isSearchNavigation) {
+					this.isManualScrolling = false;
+				}
+			} else if (this.isManualScrolling || this.isPointerDown) {
+				this.releaseViewportFreeze();
+			} else {
+				if (this.frozenScrollTop === null && this.view.scrollDOM && !this.isEditorActiveAndFocused(update.view)) {
+					this.frozenScrollTop = this.view.scrollDOM.scrollTop;
+				}
+				this.restoreFrozenViewport();
+			}
 
-			// 如果当前指针/触摸手势仍处于按住状态，发生的选区变动记录为点击选区
+			// 当前指针/触摸手势仍处于按住状态时，跳过自动居中
 			// 必须在 isEditorActiveAndFocused 检查之前执行：从其他面板（如沉浸章节列表、侧栏）点击回编辑区时，
 			// 在 pointerdown 事务发生的瞬间，Obsidian 尚未完成将本叶子置为 mod-active 的状态切换。
 			if (this.isPointerDown) {
-				if (update.selectionSet && update.state.selection.main.empty) {
-					this.pendingClickSelection = true;
-				} else if (update.selectionSet && !update.state.selection.main.empty) {
-					this.pendingClickSelection = false;
-				}
 				return;
 			}
 

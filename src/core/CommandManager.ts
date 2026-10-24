@@ -160,6 +160,22 @@ export class CommandManager {
 				icon: 'maximize-2',
 				callback: () => { void this.plugin.immersiveModeManager.toggleImmersiveMode(); }
 			});
+
+			this.plugin.addCommand({
+				id: 'toggle-immersive-auxiliary-regions',
+				name: t('command.toggle-immersive-auxiliary-regions'),
+				icon: 'panels-top-left',
+				checkCallback: (checking: boolean) => {
+					const canExecute = this.plugin.immersiveModeManager.canToggleAuxiliaryRegions();
+					if (checking) {
+						return canExecute;
+					}
+					if (canExecute) {
+						void this.plugin.immersiveModeManager.toggleAllAuxiliaryRegions();
+					}
+					return canExecute;
+				}
+			});
 		}
 	}
 
@@ -284,11 +300,12 @@ export class CommandManager {
 						.map(f => f.basename)
 					: [];
 
-				const newFileName = ChapterSorter.getNextChapterName(currentFile.basename, siblingNames);
-				if (!newFileName) {
+				const suggestedFileName = ChapterSorter.getNextChapterName(currentFile.basename, siblingNames);
+				if (!suggestedFileName) {
 					new Notice(t('notice.chapter-number-unrecognized'));
 					return;
 				}
+				const newFileName = suggestedFileName.replace(/\.md$/i, '').trimEnd() + '.md';
 
 				const newFilePath = folder && folder.path !== '/' ? `${folder.path}/${newFileName}` : newFileName;
 				const existingFile = this.plugin.app.vault.getAbstractFileByPath(newFilePath);
@@ -449,24 +466,30 @@ export class CommandManager {
 
 				if (fm.foreshadowingFileExists(file)) {
 					void (async () => {
+						let extraTags: string[] = [];
+						let existingDescriptions: string[] = [];
 						try {
-							const extraTags = await fm.getExistingTags(file);
-							new ForeshadowingInputModal(this.plugin.app, this.plugin, file.basename, initialText, submitCallback, extraTags).open();
+							extraTags = await fm.getExistingTags(file);
+							existingDescriptions = await fm.getExistingDescriptions(file);
 						} catch (err) {
-							console.error('[CommandManager] getExistingTags failed:', err);
+							console.error('[CommandManager] load existing tags/descriptions failed:', err);
 						}
+						new ForeshadowingInputModal(this.plugin.app, this.plugin, file.basename, initialText, submitCallback, extraTags, existingDescriptions).open();
 					})();
 				} else {
 					const fileName = this.plugin.settings.foreshadowing?.fileName || getDefaultFileName('foreshadowingFileName');
 					const folderPath = findBookRoot(this.plugin.app, this.plugin, file) || '';
 					new ConfirmCreateForeshadowingFileModal(this.plugin.app, fileName, folderPath, () => {
 						void (async () => {
+							let extraTags: string[] = [];
+							let existingDescriptions: string[] = [];
 							try {
-								const extraTags = await fm.getExistingTags(file);
-								new ForeshadowingInputModal(this.plugin.app, this.plugin, file.basename, initialText, submitCallback, extraTags).open();
+								extraTags = await fm.getExistingTags(file);
+								existingDescriptions = await fm.getExistingDescriptions(file);
 							} catch (err) {
-								console.error('[CommandManager] getExistingTags failed:', err);
+								console.error('[CommandManager] load existing tags/descriptions failed:', err);
 							}
+							new ForeshadowingInputModal(this.plugin.app, this.plugin, file.basename, initialText, submitCallback, extraTags, existingDescriptions).open();
 						})();
 					}).open();
 				}
@@ -552,16 +575,22 @@ export class CommandManager {
 					{ sourcePath: tlFile?.path, useAlias: false }
 				);
 
-				// 读取已有条目中的类型，传入 Modal 供下拉选择
+				// 读取已有条目中的类型与节点，传入 Modal 供下拉选择
 				void (async () => {
 					try {
 						const localTypes: string[] = [];
+						const existingNodes: Array<{ time: string; type?: string; lores?: string[] }> = [];
 						if (tlFile) {
 							const tlContent = await this.plugin.app.vault.read(tlFile);
-							const tlEntries = tlManager.parseEntries(tlContent);
+							const tlEntries = tlManager.parseEntries(tlContent, folderPath);
 							localTypes.push(
-								...new Set(tlEntries.map((e: TimelineEntry) => e.type).filter(Boolean))
+								...new Set(tlEntries.map((e: TimelineEntry) => e.type).filter((type): type is string => Boolean(type)))
 							);
+							for (const e of tlEntries) {
+								const t = typeof e.time === 'string' ? e.time.trim() : '';
+								const type = e.type?.trim() || undefined;
+								if (t) existingNodes.push({ time: t, type, lores: e.lores });
+							}
 						}
 
 						new TimelineAddModal(
@@ -571,14 +600,7 @@ export class CommandManager {
 							chapterRef,
 							folderPath,
 							(result) => {
-								tlManager.appendEntry({
-									time: result.time,
-									description: result.description,
-									chapter: result.chapter,
-									type: result.type,
-									rawBlock: '',
-									origin: result.origin
-								}, folderPath).then(async () => {
+								tlManager.appendEntry(result, folderPath).then(async () => {
 									new Notice(t('notice.timeline-added'));
 
 									// 刷新已打开的时间线视图
@@ -593,7 +615,11 @@ export class CommandManager {
 									}
 								}).catch(console.error);
 							},
-							false, localTypes, initialText
+							false,
+							localTypes,
+							initialText,
+							undefined,
+							existingNodes
 						).open();
 					} catch (err) {
 						console.error('[CommandManager] add-to-timeline failed:', err);
@@ -652,7 +678,7 @@ export class CommandManager {
 			name: t('command.copy-document'),
 			icon: 'copy',
 			editorCallback: (editor, view) => {
-				void copyDocumentContent(view.file?.basename ?? '', editor.getValue());
+				void copyDocumentContent(view.file?.basename ?? '', editor.getValue(), { includeFootnotes: this.plugin.settings.includeFootnotes });
 			}
 		});
 	}

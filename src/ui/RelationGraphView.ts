@@ -21,7 +21,6 @@
 import { ItemView, Notice, TFile } from 'obsidian';
 declare class ResizeObserver { constructor(callback: (...args: unknown[]) => void); observe(target: Element): void; disconnect(): void; }
 import type { WorkspaceLeaf } from 'obsidian';
-import type { AdaptiveDebounceManager } from '../services/AdaptiveDebounceManager';
 import type { CharacterManager } from '../services/CharacterManager';
 import type { RelationGraphManager, GraphNode, GraphData, GraphEdge } from '../services/RelationGraphManager';
 import { ForceLayoutEngine, type LayoutNode, type LayoutEdge } from '../services/ForceLayoutEngine';
@@ -79,12 +78,7 @@ export interface LayoutData {
 
 export type RelationGraphCharacterManager = Pick<
 	CharacterManager,
-	'ensureInitialized' | 'getBookPathForFile' | 'getCharacterFile'
->;
-
-export type RelationGraphAdaptiveDebounceManager = Pick<
-	AdaptiveDebounceManager,
-	'debounceFixed'
+	'ensureInitialized' | 'getBookPathForFile' | 'getCharacterFile' | 'isLorePath'
 >;
 
 export type RelationGraphManagerCapability = Pick<
@@ -94,7 +88,6 @@ export type RelationGraphManagerCapability = Pick<
 
 export interface RelationGraphViewPlugin {
 	characterManager: RelationGraphCharacterManager;
-	adaptiveDebounceManager: RelationGraphAdaptiveDebounceManager;
 	relationGraphManager: RelationGraphManagerCapability;
 }
 
@@ -148,6 +141,38 @@ export class RelationGraphView extends ItemView {
 	private resizeObserver: ResizeObserver | null = null;
 	private isClosed: boolean = false;
 	private boundVisibilityChange: (() => void) | null = null;
+	private reloadDebounceTimer: number | null = null;
+	private loadGeneration = 0;
+	private reloadPromise: Promise<void> | null = null;
+	private reloadPending = false;
+
+	private isGraphInputFile(file: TFile): boolean {
+		if (!this.filePath) return false;
+		if (file.path === this.filePath) return true;
+		if (!this.bookPath) return false;
+		const fileBookPath = this.plugin.characterManager.getBookPathForFile(file);
+		if (fileBookPath !== this.bookPath) return false;
+		return this.plugin.characterManager.isLorePath(this.bookPath, file.parent?.path || '');
+	}
+
+	private triggerDebouncedReload(): void {
+		if (this.isClosed || !this.filePath) return;
+		this.cancelDebouncedReload();
+		const win = this.container?.ownerDocument?.defaultView ?? window;
+		this.reloadDebounceTimer = win.setTimeout(() => {
+			this.reloadDebounceTimer = null;
+			void this.softReloadGraph()
+				.catch(error => console.error('[RelationGraphView] Failed to refresh lore graph:', error));
+		}, 500);
+	}
+
+	private cancelDebouncedReload(): void {
+		if (this.reloadDebounceTimer !== null) {
+			const win = this.container?.ownerDocument?.defaultView ?? window;
+			win.clearTimeout(this.reloadDebounceTimer);
+			this.reloadDebounceTimer = null;
+		}
+	}
 
 	private isGraphHidden(): boolean {
 		if (this.isClosed || !this.container || !this.container.isConnected) return true;
@@ -214,14 +239,16 @@ export class RelationGraphView extends ItemView {
 				requestRender: () => this.requestRender(),
 				onNodeDoubleClick: (node) => {
 					const entry = this.plugin.characterManager.getCharacterFile(this.bookPath, node.id);
-					if (entry) {
-						const cache = this.app.metadataCache.getFileCache(entry.file);
+					const targetFile = entry?.file ?? node.file ?? (node.sourcePath ? this.app.vault.getAbstractFileByPath(node.sourcePath) : null);
+					if (targetFile instanceof TFile) {
+						const cache = this.app.metadataCache.getFileCache(targetFile);
 						let fallbackLine: number | undefined;
+						const headingToFind = entry?.heading ?? node.heading ?? node.id;
 						if (cache?.headings) {
-							const headingInfo = cache.headings.find(h => cleanLoreHeading(h.heading) === cleanLoreHeading(entry.heading));
+							const headingInfo = cache.headings.find(h => cleanLoreHeading(h.heading) === cleanLoreHeading(headingToFind));
 							if (headingInfo) fallbackLine = headingInfo.position.start.line;
 						}
-						void smartLocateAndHighlight(this.app, entry.file, [`## ${entry.heading}`, `# ${entry.heading}`, entry.heading, node.id], {
+						void smartLocateAndHighlight(this.app, targetFile, [`## ${headingToFind}`, `# ${headingToFind}`, headingToFind, node.id], {
 							sourceLeaf: this.leaf,
 							splitIfNew: true,
 							fallbackLine
@@ -327,26 +354,24 @@ export class RelationGraphView extends ItemView {
 
 		// 监听文档变更实现图谱实时静默刷新
 		this.registerEvent(this.app.metadataCache.on('changed', (file) => {
-			if (file instanceof TFile && this.filePath && this.bookPath === this.plugin.characterManager.getBookPathForFile(file)) {
-				this.plugin.adaptiveDebounceManager.debounceFixed('relation-graph-reload', () => {
-					void this.softReloadGraph();
-					this.requestRender();
-				}, 500);
+			if (file instanceof TFile && this.isGraphInputFile(file)) {
+				this.triggerDebouncedReload();
 			}
 		}));
 
 		// 监听设定缓存刷新事件以实时静默刷新图谱
 		this.registerEvent(this.app.workspace.on('webnovel-workbench-lore-updated', () => {
 			if (this.filePath) {
-				void this.softReloadGraph()
-					.then(() => this.requestRender())
-					.catch(error => console.error('[RelationGraphView] Failed to refresh lore graph:', error));
+				this.triggerDebouncedReload();
 			}
 		}));
 	}
 
 	async onClose(): Promise<void> {
 		this.isClosed = true;
+		this.loadGeneration++;
+		this.reloadPending = false;
+		this.cancelDebouncedReload();
 
 		// 停止动画循环
 		if (this.animationFrameId) {
@@ -416,11 +441,13 @@ export class RelationGraphView extends ItemView {
 	 * 加载指定文件的关系图谱数据并启动布局
 	 */
 	public async loadGraphForFile(filePath: string): Promise<void> {
+		this.cancelDebouncedReload();
+		const token = ++this.loadGeneration;
 		this.filePath = filePath;
 
 		// 确保在手机/平板端，打开图谱时能惰性加载角色管理器缓存，避免双击跳转失效
 		await this.plugin.characterManager.ensureInitialized();
-		if (this.isClosed || !this.canvas || !this.container) return;
+		if (this.isClosed || this.loadGeneration !== token || !this.canvas || !this.container) return;
 
 		const file = this.app.vault.getAbstractFileByPath(filePath);
 		if (!(file instanceof TFile)) {
@@ -432,7 +459,7 @@ export class RelationGraphView extends ItemView {
 
 		const manager = this.plugin.relationGraphManager;
 		const data = await manager.buildGraphData(file);
-		if (this.isClosed || !this.canvas || !this.container) return;
+		if (this.isClosed || this.loadGeneration !== token || !this.canvas || !this.container) return;
 
 		if (data.nodes.length === 0) {
 			this.showEmptyState();
@@ -478,14 +505,34 @@ export class RelationGraphView extends ItemView {
 	/**
 	 * 静默刷新图谱数据（保留现有节点的物理状态），用于文档编辑时的实时反馈
 	 */
-	private async softReloadGraph(): Promise<void> {
+	private softReloadGraph(): Promise<void> {
+		if (this.isClosed) return Promise.resolve();
+		if (this.reloadPromise) {
+			this.reloadPending = true;
+			return this.reloadPromise;
+		}
+		this.reloadPromise = (async () => {
+			try {
+				do {
+					this.reloadPending = false;
+					await this.performGraphReload();
+				} while (this.reloadPending && !this.isClosed);
+			} finally {
+				this.reloadPromise = null;
+			}
+		})();
+		return this.reloadPromise;
+	}
+
+	private async performGraphReload(): Promise<void> {
 		if (this.isClosed || !this.filePath) return;
+		const token = ++this.loadGeneration;
 		const file = this.app.vault.getAbstractFileByPath(this.filePath);
 		if (!(file instanceof TFile)) return;
 
 		const manager = this.plugin.relationGraphManager;
 		const newData = await manager.buildGraphData(file);
-		if (this.isClosed || !this.canvas || !this.container) return;
+		if (this.isClosed || this.loadGeneration !== token || !this.canvas || !this.container) return;
 
 		if (newData.nodes.length === 0) {
 			this.showEmptyState();
@@ -530,6 +577,7 @@ export class RelationGraphView extends ItemView {
 			this.initEngine();
 			this.startAnimationLoop(true);
 		}
+		this.requestRender();
 	}
 
 	/**
@@ -581,54 +629,6 @@ export class RelationGraphView extends ItemView {
 		}));
 
 		this.engine = new ForceLayoutEngine(layoutNodes, this.graphData.edges, width, height);
-	}
-
-	/**
-	 * 自动计算图谱的边界，并调整缩放和平移以适应屏幕
-	 */
-	private fitToScreen(): void {
-		if (!this.canvas || this.graphData.nodes.length === 0) return;
-
-		let minX = Infinity;
-		let minY = Infinity;
-		let maxX = -Infinity;
-		let maxY = -Infinity;
-
-		for (const node of this.graphData.nodes) {
-			if (node.x < minX) minX = node.x;
-			if (node.y < minY) minY = node.y;
-			if (node.x > maxX) maxX = node.x;
-			if (node.y > maxY) maxY = node.y;
-		}
-
-		if (minX === Infinity || maxX - minX < 10) {
-			this.renderState.panX = 0;
-			this.renderState.panY = 0;
-			this.renderState.scale = 1;
-			return;
-		}
-
-		const padding = 60;
-		const graphWidth = maxX - minX;
-		const graphHeight = maxY - minY;
-		
-		const canvasWidth = this.canvas.width / DPR;
-		const canvasHeight = this.canvas.height / DPR;
-
-		const scaleX = (canvasWidth - padding * 2) / Math.max(graphWidth, 1);
-		const scaleY = (canvasHeight - padding * 2) / Math.max(graphHeight, 1);
-		
-		// 大幅提高小图谱的默认放大倍率（上限从 1.8 提高到 2.8，基础放大 1.6 倍）
-		let targetScale = Math.min(scaleX, scaleY) * 1.6;
-		targetScale = Math.max(0.6, Math.min(targetScale, 2.8));
-
-		this.renderState.scale = targetScale;
-
-		const centerX = (minX + maxX) / 2;
-		const centerY = (minY + maxY) / 2;
-
-		this.renderState.panX = (canvasWidth / 2 - centerX) * this.renderState.scale;
-		this.renderState.panY = (canvasHeight / 2 - centerY) * this.renderState.scale;
 	}
 
 	/**
@@ -770,65 +770,6 @@ export class RelationGraphView extends ItemView {
 	// ==========================================
 
 	/**
-	 * 进入局部模式：仅显示目标节点及其 1 跳邻居
-	 */
-	private enterLocalMode(focusNode: GraphNode): void {
-		if (!this.fullGraphData) {
-			// 首次进入：备份全量数据
-			this.fullGraphData = {
-				nodes: [...this.graphData.nodes],
-				edges: [...this.graphData.edges],
-			};
-		}
-
-		this.renderState.isLocalMode = true;
-		this.renderState.localFocusNode = focusNode;
-
-		// 筛选 1 跳邻居
-		const neighborIds = new Set<string>();
-		neighborIds.add(focusNode.id);
-
-		for (const edge of this.fullGraphData.edges) {
-			if (edge.source === focusNode.id) neighborIds.add(edge.target);
-			if (edge.target === focusNode.id) neighborIds.add(edge.source);
-		}
-
-		// 筛选节点和边
-		this.graphData = {
-			nodes: this.fullGraphData.nodes.filter(n => neighborIds.has(n.id)),
-			edges: this.fullGraphData.edges.filter(
-				e => neighborIds.has(e.source) && neighborIds.has(e.target)
-			),
-		};
-
-		const cx = this.canvas ? this.canvas.width / DPR / 2 : 150;
-		const cy = this.canvas ? this.canvas.height / DPR / 2 : 150;
-
-		// 将焦点节点固定在中心，周围节点随机分布，由 D3 自然散开成圆形
-		for (const node of this.graphData.nodes) {
-			if (node.id === focusNode.id) {
-				node.x = cx;
-				node.y = cy;
-				node.pinned = true;
-			} else {
-				node.x = cx + (Math.random() - 0.5) * 20;
-				node.y = cy + (Math.random() - 0.5) * 20;
-				node.pinned = false;
-			}
-			node.vx = 0;
-			node.vy = 0;
-		}
-
-		this.renderState.selectedNode = focusNode;
-		this.controller?.updateLayout(this.graphData);
-		this.buildEdgeOffsets();
-		this.initEngine();
-		this.updateBreadcrumb();
-		this.updateHint();
-		this.startAnimationLoop(true);
-	}
-
-	/**
 	 * 退出局部模式：恢复全量图谱
 	 */
 	private exitLocalMode(): void {
@@ -930,22 +871,5 @@ export class RelationGraphView extends ItemView {
 		if (!this.graphData) return;
 		const colors = this.getThemeColors();
 		GraphRenderer.buildEdgeOffsets(this.graphData, this.renderState, colors.curveOffset, force);
-	}
-
-	/**
-	 * 将颜色字符串调整透明度
-	 * 简单实现：如果是 hex 格式，转为 rgba
-	 */
-	private adjustAlpha(color: string, alpha: number): string {
-		// 尝试匹配 hex 颜色
-		const hexMatch = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(color);
-		if (hexMatch) {
-			const r = parseInt(hexMatch[1], 16);
-			const g = parseInt(hexMatch[2], 16);
-			const b = parseInt(hexMatch[3], 16);
-			return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-		}
-		// 如果不是 hex，原样返回
-		return color;
 	}
 }

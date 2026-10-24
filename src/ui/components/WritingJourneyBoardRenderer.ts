@@ -62,7 +62,13 @@ export class WritingJourneyBoardRenderer {
 		}
 
 		const rawEvents = result.log?.events || [];
-		if (rawEvents.length === 0) {
+		// 旧记录仍用于追踪章节当前路径，但纯粹清理标题尾部空格不作为创作历程展示。
+		let displayEvents = rawEvents.filter(event => !this.isTrailingSpaceCleanup(event));
+		if (displayEvents.length === 1 && displayEvents[0].type === 'tracking.started'
+			&& rawEvents.some(event => this.isTrailingSpaceCleanup(event))) {
+			displayEvents = [];
+		}
+		if (displayEvents.length === 0) {
 			boardContainer.createDiv({
 				cls: 'wn-corkboard-empty-msg',
 				text: t('writing-journey.empty')
@@ -70,8 +76,11 @@ export class WritingJourneyBoardRenderer {
 			return;
 		}
 
+		// 构建路径解析索引（必须使用原始完整的 rawEvents 顺序）
+		const resolvedPathIndex = this.buildResolvedPathIndex(rawEvents);
+
 		// 排序：默认时间倒序（最新事件在最上方），可切换为时间正序（最早事件在最上方）
-		const sortedEvents = this.sortEvents(rawEvents, isDescending);
+		const sortedEvents = this.sortEvents(displayEvents, isDescending);
 
 		// 关键词与时间过滤
 		const tokens = tokenizeWorkbenchFilter(query);
@@ -91,8 +100,20 @@ export class WritingJourneyBoardRenderer {
 		const listEl = boardContainer.createDiv('wn-writing-journey-list');
 
 		for (const event of filteredEvents) {
-			this.renderEventRow(listEl, event, app, currentBookPath, rawEvents);
+			this.renderEventRow(listEl, event, app, currentBookPath, resolvedPathIndex);
 		}
+	}
+
+	private static isTrailingSpaceCleanup(event: WritingJourneyEvent): boolean {
+		if (event.type !== 'chapter.renamed') return false;
+		if (!event.oldTitle.endsWith(' ') || event.oldTitle.trimEnd() !== event.newTitle) return false;
+		const oldSlash = event.oldPath.lastIndexOf('/');
+		const newSlash = event.newPath.lastIndexOf('/');
+		const oldParent = oldSlash < 0 ? '' : event.oldPath.slice(0, oldSlash);
+		const newParent = newSlash < 0 ? '' : event.newPath.slice(0, newSlash);
+		return oldParent === newParent
+			&& event.oldPath.slice(oldSlash + 1) === `${event.oldTitle}.md`
+			&& event.newPath.slice(newSlash + 1) === `${event.newTitle}.md`;
 	}
 
 	public static getEventDisplayInfo(event: WritingJourneyEvent): EventDisplayInfo {
@@ -296,23 +317,23 @@ export class WritingJourneyBoardRenderer {
 			.map(({ event }) => event);
 	}
 
-	public static sortEventsNewestFirst(events: WritingJourneyEvent[]): WritingJourneyEvent[] {
-		return this.sortEvents(events, true);
-	}
-
-	public static sortEventsOldestFirst(events: WritingJourneyEvent[]): WritingJourneyEvent[] {
-		return this.sortEvents(events, false);
-	}
-
-	private static resolveLatestPath(initialPath: string, allEvents: WritingJourneyEvent[]): string {
-		let currentPath = initialPath;
-		// 顺着事件链查找后续的重命名记录
-		for (const ev of allEvents) {
-			if ((ev.type === 'chapter.renamed' || ev.type === 'chapter.moved') && ev.oldPath === currentPath) {
-				currentPath = ev.newPath;
+	private static buildResolvedPathIndex(rawEvents: readonly WritingJourneyEvent[]): ReadonlyMap<string, string> {
+		const resolvedMap = new Map<string, string>();
+		for (let i = rawEvents.length - 1; i >= 0; i--) {
+			const ev = rawEvents[i];
+			if (ev.type === 'chapter.renamed' || ev.type === 'chapter.moved') {
+				const futureTarget = resolvedMap.get(ev.newPath) ?? ev.newPath;
+				resolvedMap.set(ev.oldPath, futureTarget);
 			}
 		}
-		return currentPath;
+		return resolvedMap;
+	}
+
+	private static resolveLatestPath(
+		initialPath: string,
+		resolvedPathIndex: ReadonlyMap<string, string>
+	): string {
+		return resolvedPathIndex.get(initialPath) ?? initialPath;
 	}
 
 	private static renderEventRow(
@@ -320,7 +341,7 @@ export class WritingJourneyBoardRenderer {
 		event: WritingJourneyEvent,
 		app: App,
 		currentBookPath: string,
-		allEvents: WritingJourneyEvent[]
+		resolvedPathIndex: ReadonlyMap<string, string>
 	): void {
 		const info = this.getEventDisplayInfo(event);
 		const row = container.createDiv('wn-writing-journey-item');
@@ -354,7 +375,7 @@ export class WritingJourneyBoardRenderer {
 					text: t('writing-journey.deleted')
 				});
 			} else {
-				const latestPath = this.resolveLatestPath(info.chapterPath, allEvents);
+				const latestPath = this.resolveLatestPath(info.chapterPath, resolvedPathIndex);
 				const file = app.vault.getAbstractFileByPath(latestPath);
 				const isExtant = file instanceof TFile;
 

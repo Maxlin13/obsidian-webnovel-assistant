@@ -1,3 +1,233 @@
+## ✨ v4.0.3
+
+### 功能优化
+
+- **沉浸辅助区域**：上下左右的辅助区域可通过边缘箭头单独收起、展开，并记住布局和尺寸。也可通过命令或自设快捷键一键隐藏全部区域，再次执行即可恢复原布局。
+- **沉浸打字机设置**：开启打字机滚动后，点击旁边的齿轮，即可调整聚焦行的位置和其他行的透明度，立即生效并自动保存。
+- **合并章节**：可勾选需要合并的章节，按原顺序导出。默认全选，支持全选/全不选、Shift 连选和搜索结果批量选择；手机和平板也可选择合并范围。
+- **搜索体验**：优化工作台搜索和高级搜索，减少重复读取，改善长文和大量结果下的响应速度，保留原有匹配、排序和定位方式。
+- **写作历程**：优化大量记录中的章节链接处理，改名、移动后仍可正常跳转。
+- **多窗口一览**：章节一览和设定一览各自刷新，关闭其中一个不会打断其他窗口的更新。
+- **运行优化**：减少工作台、便签、图谱、校对和移动端悬浮统计的重复处理，降低资源占用；关闭视图或插件后及时停止相关后台任务。
+- **插件体积**：精简插件文件，减小体积。
+
+### Bug 修复
+
+- **章节命名与关联**：创建下一章或自动拆分时，不再给无标题章名留下多余的末尾空格。已有带空格的章节也能正确关联到时间线，跨卷同名章节不会混淆。
+- **工作台时间轴**：新增或编辑事件后及时刷新卡片，随后拖入章节不再误报内容冲突；保存失败会保留输入，遇到其他修改仍会提示，避免覆盖。
+- **写作历程**：从光标处拆分后，仅为符合章节收录规则的新文件记录“创建章节”，避免将普通文档或合并文档误记为新章节。
+- **字数统计**：修复首次统计含大型代码块的文档时长时间卡顿的问题，并保留列表、表格附近的原始空行。感谢 [@SereinLeaves](https://github.com/SereinLeaves) 通过 [PR #45](https://github.com/HatanoChihiro/obsidian-webnovel-assistant/pull/45) 贡献修复。
+- **搜索与侧栏刷新**：关闭搜索、重新查询或切换作品后，旧结果不再干扰当前内容；时间线和伏笔操作不会误改其他作品。
+
+### English Changelog
+
+#### Enhancements
+
+- **Immersive auxiliary regions**: Use edge arrows to collapse or expand each region, with layout and sizes remembered. A command or custom hotkey hides all regions; use it again to restore the previous layout.
+- **Immersive typewriter settings**: With typewriter scrolling enabled, click the nearby gear to adjust the focused line's position and other lines' opacity. Changes apply immediately and save automatically.
+- **Chapter merging**: Choose chapters to export in their original order. All chapters start selected, with select/deselect all, Shift range selection, and bulk selection of search results. Selection is also available on phones and tablets.
+- **Search experience**: Improve Workbench and advanced search responsiveness for long documents and large result lists by reducing repeated reads, while preserving matching, sorting, and navigation.
+- **Writing journey**: Improve chapter-link handling in large histories, with links still working after renames and moves.
+- **Overview windows**: Chapter and lore overviews refresh independently, so closing one does not interrupt updates in another.
+- **Performance**: Reduce repeated work and resource use in the Workbench, sticky notes, graphs, proofreading, and mobile floating statistics. Related background tasks stop when views or the plugin close.
+- **Plugin size**: Reduce the plugin file size.
+
+#### Bug Fixes
+
+- **Chapter names and links**: Creating the next chapter or splitting automatically no longer leaves extra trailing spaces in untitled chapter names. Existing chapters with spaces link correctly to the timeline, including same-name chapters in different volumes.
+- **Workbench timeline**: Event cards refresh after adding or editing, and immediately dropping a chapter no longer reports a false conflict. Failed saves retain your input, while conflicting changes still trigger a warning to prevent overwriting.
+- **Writing journey**: Splitting at the cursor records chapter creation only when the new file meets chapter-list rules, avoiding false entries for ordinary or merged documents.
+- **Word counting**: Fix long stalls on the first count of documents containing large code blocks, and preserve blank lines around lists and tables. Thanks to [@SereinLeaves](https://github.com/SereinLeaves) for contributing the fix in [PR #45](https://github.com/HatanoChihiro/obsidian-webnovel-assistant/pull/45).
+- **Search and sidebar refreshes**: Old results no longer interfere after closing search, starting a new query, or switching works. Timeline and foreshadowing actions do not accidentally change another work.
+
+## ✨ v4.0.2
+
+### 新增功能
+
+- **移动端设定轨迹**：手机和平板支持全屏横向编辑、单指平移和双指缩放。
+- **沉浸参考文档**：桌面端沉浸模式支持搜索并打开库内 Markdown 文档作为参考，并按作品记住上次的参考文档。
+
+### 功能优化
+
+- **大型设定轨迹**：减少空白单元格，降低大型轨迹板的渲染开销，保留事件编辑、缩放和平移操作。
+- **工作台性能**：按当前看板准备数据，单章变化时局部更新章节卡片，减少整板重建并保留正在编辑的内容。
+- **状态面板性能**：计时刷新减少任务读取和历史汇总，任务文件与章节属性的变化仍及时显示。
+- **写作统计性能**：多个统计入口复用未变化正文的计算结果，减少重复全文统计和 Markdown 清理。
+- **关联与排序性能**：减少时间线、伏笔关联和批量章节排序的重复计算，改善大型作品的处理速度。
+- **时间线筛选**：侧面板和工作台支持同时选择多个类型，并可与关联设定组合筛选。
+- **作品选择记忆**：关闭全部文档或重启后，实时状态面板保留上次作品；无文档时新开的工作台沿用该作品。章节目标与状态摘要仅在当前打开章节时显示，离开章节后自动隐藏。
+- **目录设置**：工作区和严格章节模式例外目录改为每行一个路径，支持名称含逗号的文件夹。
+
+### Bug 修复
+
+- **写作热力图**：零字数使用随主题背景调整的低饱和灰色，与有字数记录区分；图例、数据面板和主页保持一致。
+- **近七日写作图表**：固定显示今天及前六天，缺失日期补零，日期包含月份；下方汇总与日均使用同一七日范围。
+- **时间线保存**：并发编辑或拖动时保留其他修改；目标事件已变化时提示冲突，避免覆盖。
+- **字数统计**：快速切换章节时，延迟读取不再覆盖当前章节的字数和写作增量。
+- **多工作台**：同时打开的工作台分别刷新，关闭其中一个不会取消其他工作台的更新。
+- **轨迹编辑**：保存事件描述后，保留画布位置和缩放。
+- **时间线章节关联**：修复含中英文逗号的章节名被错误拆分、无法正确关联的问题。
+- **主页排版**：长字段在窄面板下可正常换行，不再挤压标签。
+- **打字机滚动**：修复编辑器失焦后手动浏览被拉回旧位置的问题。
+
+此前已被错误拆分的章节关联或目录路径需重新设置。
+
+### English Changelog
+
+#### New Features
+
+- **Mobile Lore Trajectory**: Phones and tablets support fullscreen landscape editing, one-finger panning, and pinch zoom.
+- **Immersive references**: Desktop Immersive Mode can search and open Markdown documents from the vault as references, remembering the last reference document for each work.
+
+#### Enhancements
+
+- **Large lore trajectories**: Render fewer empty cells to reduce overhead on large boards while retaining event editing, zoom, and pan controls.
+- **Workbench performance**: Prepare data for the current board and update individual chapter cards when possible, reducing full rebuilds and preserving active edits.
+- **Status panel performance**: Timer updates avoid repeated task reads and history aggregation while task file and chapter property changes still refresh the panel.
+- **Writing statistics performance**: Reuse results for unchanged text across statistics displays, avoiding repeated full-document counting and Markdown cleanup.
+- **Linking and sorting performance**: Reduce repeated work when resolving timeline and foreshadowing links and sorting large chapter lists.
+- **Timeline filters**: Select multiple types in the sidebar and Workbench, and combine them with linked lore filters.
+- **Work selection memory**: Writing Status keeps the last work selected after all documents are closed or the app restarts. A new Workbench opened with no documents open uses the same work. Chapter goals and status summaries appear only for the currently open chapter and hide when you leave it.
+- **Folder settings**: Workspace folders and strict chapter exceptions now use one path per line, supporting commas in folder names.
+
+#### Bug Fixes
+
+- **Writing heatmap**: Use a low-saturation gray that adapts to the theme background for zero words, distinguishing empty days from writing days consistently across the legend, statistics panel, and Homepage.
+- **Recent writing chart**: Show today and the preceding six calendar days, fill missing dates with zero, include the month in labels, and use the same seven-day range for summaries and daily averages.
+- **Timeline saving**: Preserve concurrent changes during edits and moves, and report conflicts when the target event has changed.
+- **Word counts**: Delayed reads no longer overwrite the current chapter's count or writing delta after a quick chapter switch.
+- **Multiple Workbenches**: Each Workbench refreshes independently; closing one does not cancel another's pending update.
+- **Trajectory editing**: Saving an event description keeps the canvas position and zoom.
+- **Timeline chapter links**: Fixed chapter names containing ASCII or fullwidth commas being split incorrectly and failing to link correctly.
+- **Homepage layout**: Long fields wrap in narrow panes without crowding labels.
+- **Typewriter scrolling**: Fixed manual scrolling being pulled back to an old position after the editor loses focus.
+
+Chapter associations or folder paths previously split incorrectly must be set up again.
+
+## ✨ v4.0.1
+
+### 新增功能
+
+- **设定卡片大预览**：在工作台设定看板的卡片视图与设定一览中，可展开只读大预览，查看完整正文、表格与代码块。设置中的总开关默认关闭；开启后可选择悬停预览、保持面板常驻及常驻数量上限，手机通过展开按钮打开。感谢 [@tyf2018](https://github.com/tyf2018) 通过 [PR #40](https://github.com/HatanoChihiro/obsidian-webnovel-assistant/pull/40) 贡献此功能。
+
+### Bug 修复
+
+- **对白高亮插件兼容**：修复与 aDHL 等对白高亮插件同时启用时，在重复角色名附近键入可能导致前面的名字或中间正文消失的问题，保留角色名标记与悬停卡片。
+
+### English Changelog
+
+#### New Features
+
+- **Large lore card previews**: Expand a read-only panel in the Workbench lore board's card view and Lore Overview to read full descriptions, tables, and code blocks. The master switch is off by default; enable it to use manual expansion, optional hover previews, persistent panels, and a limit on open panels. On phones, use the expand button. Thanks to [@tyf2018](https://github.com/tyf2018) for contributing this feature in [PR #40](https://github.com/HatanoChihiro/obsidian-webnovel-assistant/pull/40).
+
+#### Bug Fixes
+
+- **Dialogue highlighter compatibility**: Fixed typing around repeated character names deleting an earlier name or intervening text when used with aDHL and other dialogue highlighting plugins. Character markers and hover cards remain available.
+
+## ✨ v4.0.0
+
+### 新增功能
+
+#### 时间线全面升级
+
+- **节点更清晰**：时间节点按名称、类型和关联设定区分，只有三者一致才会合并；其他同名节点各自保留事件，已有时间线仍可使用。从正文添加事件时，可直接选用标明类型和关联设定的已有节点。
+- **两种浏览视图**：工作台时间轴可在瀑布流与横向“设定轨迹”间切换。轨迹将同名节点排在同一列，按类型和设定展示各自事件；同名同类型节点共用时间标记，没有未关联节点时隐藏“未关联设定”行。
+- **自由浏览与独立筛选**：在轨迹中拖动画布、缩放或双击空白处恢复原大小；每次重绘会回到初始位置和 100% 缩放。工作台与时间线侧面板可分别筛选类型和关联设定，侧面板排序不影响工作台。
+- **查看与编辑**：点击时间标记可定位到时间线文件中首个对应节点；点击章节名打开正文，悬停查看摘要。事件描述可原位编辑、换行，并在点击外侧时自动保存。
+
+#### 系列作品与公共设定
+
+- 新建、导入或管理作品时可指定所属系列；创作主页和工作台会显示系列名称。
+- 同系列作品可共用“设定/系列”中的设定，并在编辑器速查、工作台设定看板及新增设定时使用。私有设定仍只属于本作品；公共目录名称可在设置中调整。
+
+### 修复与优化
+
+- **繁体中文章节命名**：繁体中文环境首次使用时，可直接识别、排序并续写“第一節”“第一冊”“第貳章”等常见章名，同时兼容已有简体章名。感谢 [@ycc90123](https://github.com/ycc90123) 通过 [PR #39](https://github.com/HatanoChihiro/obsidian-webnovel-assistant/pull/39) 贡献此功能。
+- **作品历程**：仅清理章节标题末尾空格时不再显示改名，已有记录也会隐藏。
+- **时间线**：相同时间文本的节点不再导致编辑或连线错位。
+- **拖拽**：中断长按拖拽后，工作台和时间线不再残留拖拽样式。
+- **多作品**：不同作品的设定更新与工作台刷新不再互相干扰。
+- **文件列表**：修复在默认设置下首次点击子文件夹笔记时只更新状态栏而无法打开文件的问题。
+- **性能**：减少主页、移动端统计和关系图谱的重复刷新；切换作品会释放旧搜索缓存，关闭便签后不再产生延迟界面更新，并减少弹窗监听的重复检查。
+
+### English Changelog
+
+#### New Features
+
+##### Comprehensive Timeline Upgrade
+
+- **Clearer nodes**: Timeline nodes are distinguished by their time label, type, and associated lore, and merge only when all three match. Other nodes with the same label keep their own events, and existing timelines remain usable. When adding an event from selected text, you can choose an existing node with its type and lore shown.
+- **Two ways to browse**: Switch the Workbench timeline between waterfall and horizontal Lore Trajectory views. The trajectory places nodes with the same label in one column and shows their events by type and lore. Nodes with the same label and type share a time marker; the unassociated lore lane appears only when needed.
+- **Flexible browsing and separate filters**: Drag or zoom the trajectory, or double-click blank space to reset its size; each redraw starts at the default position and 100% zoom. Filter type and lore independently in the Workbench and Timeline sidebar; sidebar ordering does not affect the Workbench.
+- **Viewing and editing**: Click a time marker to open its first corresponding node in the timeline file, or click a chapter name to open the chapter and hover for its synopsis. Edit event descriptions in place, add line breaks, and save by clicking outside.
+
+##### Series Works & Shared Lore
+
+- Assign a series when creating, importing, or managing a work. Its series name appears on the Creative Homepage and in the Workbench.
+- Works in a series can share lore from their Lore/Series folders in editor lookup, the Workbench lore board, and Add Lore. Private lore stays with each work; the shared folder name is configurable.
+
+#### Fixes & Improvements
+
+- **Traditional Chinese chapter names**: New Traditional Chinese installations recognize, sort, and continue common chapter names such as “第一節”, “第一冊”, and “第貳章” by default, while still accepting existing Simplified Chinese names. Thanks to [@ycc90123](https://github.com/ycc90123) for contributing this feature in [PR #39](https://github.com/HatanoChihiro/obsidian-webnovel-assistant/pull/39).
+- **Writing Journey**: Trimming trailing spaces from a chapter title no longer appears as a rename, including in existing history.
+- **Timeline**: Nodes with the same time label no longer cause misplaced edits or links.
+- **Drag & drop**: Interrupting a long press no longer leaves drag styling behind in the Workbench or Timeline.
+- **Multiple works**: Lore updates and Workbench refreshes from one work no longer interfere with another.
+- **File Explorer**: Fixed an issue under default settings where clicking a note in a subfolder for the first time changed the status bar but failed to open the file.
+- **Performance**: Fewer duplicate Homepage, mobile statistics, and relation graph refreshes. Switching works releases old search caches, closing notes prevents delayed UI updates, and modal monitoring performs fewer redundant checks.
+
+## 🔧 v3.9.11
+
+### 新增功能
+
+- **时间线设定关联**：每个时间节点现在可关联多个人物或设定，原时间轴看板会在类型旁以不同混色徽章展示关联设定，并支持通过侧面板快速筛选人物线或其他设定轨迹。
+- **双层多选筛选**：时间线侧面板在类型筛选下新增关联设定多选；伏笔侧面板的标签筛选同步升级为多选，并与工作台实时联动。
+- **快捷合并已有时间节点与伏笔**：从选中正文添加时间线或标注伏笔时，对话框新增已有时间节点与已有伏笔说明的选择器；选择已有条目可快速填充合并键（时间点或伏笔说明），无需手动查找复制，同时输入框保持可编辑。
+
+### Bug 修复
+
+- **写作工作台伏笔状态实时刷新**：修复已打开的写作工作台在添加、阶段回收或最终回收伏笔后章节卡片伏笔徽章仍显示旧状态、必须重新打开工作台才能刷新的问题；现在修改当前作品的伏笔文件后会自动清理内存缓存并即时刷新卡片徽章。
+- **打字机模式与其他插件留白与视口兼容**：修复打字机模式在启用或关闭时可能覆盖其他插件（如 Pixel Banner）设置的编辑器上下留白，以及打字机关闭后仍可能触发过期视口滚动恢复的问题；现在仅接管打字机自身应用的留白并在退出时正确还原第三方最新留白，同时在关闭后立即终止视口位置恢复。感谢 Aluxes（[@AshenAshes](https://github.com/AshenAshes)）通过 [PR #35](https://github.com/HatanoChihiro/obsidian-webnovel-assistant/pull/35) 贡献修复。
+
+### English Changelog
+
+#### New Features
+
+- **Timeline Lore Links**: Each timeline node can now link to multiple characters or lore entries. The editable waterfall shows distinct lore badges beside the type badge, and the sidebar can filter the board by one or more linked lore entries.
+- **Two-Level Multi-Select Filters**: The Timeline sidebar adds a multi-select lore row beneath its type filter, and the Foreshadowing sidebar tag row now supports multi-select as well; both stay synchronized with the Workbench.
+- **Quick Merge for Existing Timeline Nodes & Foreshadowing**: When adding timeline events or marking foreshadowing from selected text, dialogs now offer an optional selector to pick from existing timeline nodes or foreshadowing descriptions, easily filling merge keys while leaving fields fully editable.
+
+#### Bug Fixes
+
+- **Workbench Foreshadowing Badge Live Refresh**: Fixed an issue where an already-open Writing Workbench kept stale foreshadowing badges on chapter cards after adding, partially recovering, or finally recovering foreshadowing until reopening the Workbench; modifying the current novel's foreshadowing file now automatically invalidates the in-memory cache and immediately refreshes chapter badges.
+- **Typewriter Spacing and Viewport Compatibility**: Fixed an issue where typewriter mode could overwrite editor padding set by other plugins (such as Pixel Banner) or trigger stale viewport scroll restoration after being disabled; it now only manages its own applied spacing, reliably restores third-party padding when exiting, and immediately stops viewport restoration once disabled. Thanks to Aluxes ([@AshenAshes](https://github.com/AshenAshes)) for contributing the fix in [PR #35](https://github.com/HatanoChihiro/obsidian-webnovel-assistant/pull/35).
+
+---
+
+## 🔧 v3.9.10
+
+### 新增功能
+
+- **可选的脚注统计策略**：在字数统计设置中新增「统计与复制时包含脚注内容」选项（默认关闭）。开启后，多行脚注定义、行内脚注以及引用标记将完整保留在统计数字和“复制纯净文本”中；关闭时则一并排除上述所有非正文内容。
+
+### Bug 修复
+
+- **写作历程删除记录**：删除不符合章节规则的普通 Markdown 文件时不再误记为“删除章节”，写作历程现在与新建、重命名操作使用一致的章节资格判断。
+- **写作实时状态图表自适应**：修复侧边栏变窄时近 7 日字数统计柱状图超出卡片范围的问题，图表列与间距现在会随可用宽度同步收缩。
+
+### English Changelog
+
+#### New Features
+
+- **Optional Footnote Policy**: Added an "Include footnotes in word count and copy" toggle in settings (disabled by default). When enabled, multiline footnote definitions, inline footnotes, and reference markers are fully preserved in word counts and "Copy This Document" plain text; when disabled, all such non-body contents are strictly excluded.
+
+#### Bug Fixes
+
+- **Writing Journey Deletion Records**: Deleting a regular Markdown file that is not eligible as a chapter no longer creates a "Chapter Deleted" event; deletion now uses the same chapter eligibility check as creation and rename operations.
+- **Responsive Live Writing Chart**: Fixed the recent seven-day word-count chart overflowing its card when the Writing Status sidebar is narrowed; chart columns and spacing now shrink with the available width.
+
+---
+
 ## 🔧 v3.9.9
 
 ### 新增功能

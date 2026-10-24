@@ -1,7 +1,7 @@
 import type { App, PluginManifest } from 'obsidian';
 import { Plugin, TFile, TFolder, Notice, MarkdownView, MarkdownRenderChild, type MarkdownPostProcessorContext, Vault, type TAbstractFile } from 'obsidian';
 import type { AccurateCountSettings } from './src/types/settings';
-import type { WebNovelAssistantPlugin } from './src/types/plugin';
+import type { WebNovelAssistantPlugin, SeriesLoreRenameResult } from './src/types/plugin';
 import { isDesktop } from './src/utils';
 import { getDefaultFileNameCandidates, type DefaultFileNameKey } from './src/i18n/data-keys';
 import type { CacheManager } from './src/services/CacheManager';
@@ -28,6 +28,7 @@ import type { TimelineManager } from './src/services/TimelineManager';
 import type { RelationGraphManager } from './src/services/RelationGraphManager';
 import { ObsHtmlBuilder } from './src/services/ObsHtmlBuilder';
 import type { ImmersiveModeManager } from './src/ui/ImmersiveModeManager';
+import type { ImmersiveReferenceManager } from './src/services/ImmersiveReferenceManager';
 import type { HomepageManager } from './src/services/HomepageManager';
 import type { StatisticsManager } from './src/services/StatisticsManager';
 import type { StickyNoteDataManager } from './src/services/StickyNoteDataManager';
@@ -57,6 +58,7 @@ import { isSelectionEligibleForAnnotate } from './src/utils/proofreadingHelpers'
 import type { LoreSyncService } from './src/services/LoreSyncService';
 import { ServiceRegistry } from './src/core/ServiceRegistry';
 import { PluginBootstrapper } from './src/core/PluginBootstrapper';
+import { observeModalState } from './src/utils/modalObserver';
 
 export default class AccurateChineseCountPlugin extends Plugin implements WebNovelAssistantPlugin {
 	public wordCountExtensionHolder: Extension[] = [];
@@ -76,9 +78,7 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 	lastTaskFolder: string = '';
 
 	lastEditTime: number = Date.now();
-	suspendTime: number = 0;
 	isUnloading: boolean = false;
-	private _loreCandidatesCache: Set<string> | null = null;
 
 	
 	get activeNotes(): FloatingStickyNote[] {
@@ -114,6 +114,7 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 	get styleManager(): StyleManager | undefined { return this.services.getOptional('StyleManager'); }
 	get stickyNoteManager(): StickyNoteDataManager { return this.services.get('StickyNoteDataManager'); }
 	get immersiveModeManager(): ImmersiveModeManager { return this.services.get('ImmersiveModeManager'); }
+	get immersiveReferenceManager(): ImmersiveReferenceManager { return this.services.get('ImmersiveReferenceManager'); }
 	get homepageManager(): HomepageManager { return this.services.get('HomepageManager'); }
 	get commandManager(): CommandManager { return this.services.get('CommandManager'); }
 	get viewManager(): ViewManager { return this.services.get('ViewManager'); }
@@ -312,10 +313,7 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 		// 如果处于沉浸模式，立即刷新便签列表视图
 		if (activeDocument.body.classList.contains('immersive-mode-active')) {
 			// 给一点额外时间让设置/文件持久化完成
-			const timer = window.setTimeout(() => {
-				this.stickyNoteManager?.refreshImmersiveNotes();
-			}, 200);
-			this.register(() => window.clearTimeout(timer));
+			this.stickyNoteManager?.scheduleRefresh();
 		}
 	}
 	
@@ -326,29 +324,7 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 	 */
 	public setupModalObserver(): void {
 		const mainDoc = this.app.workspace.containerEl?.ownerDocument || activeDocument;
-		const updateModalState = () => {
-			const hasModal = !!(
-				mainDoc.body.querySelector('.modal-container, .modal.mod-settings, .vertical-tabs-container, .modal-bg') ||
-				mainDoc.body.classList.contains('is-popout-modal')
-			);
-			if (hasModal) {
-				mainDoc.body.classList.add('webnovel-modal-active');
-			} else {
-				mainDoc.body.classList.remove('webnovel-modal-active');
-			}
-		};
-
-		updateModalState();
-
-		const observer = new MutationObserver(() => {
-			updateModalState();
-		});
-
-		observer.observe(mainDoc.body, { childList: true, subtree: true });
-		this.register(() => {
-			observer.disconnect();
-			mainDoc.body.classList.remove('webnovel-modal-active');
-		});
+		this.register(observeModalState(mainDoc));
 	}
 
 	/**
@@ -588,7 +564,6 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 
 
 	async saveSettings() {
-		this._loreCandidatesCache = null;
 		await this.settingsManager.saveSettings();
 	}
 
@@ -705,11 +680,18 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 		return count;
 	}
 
+	public async renameAllSeriesLoreFolders(oldName: string, newName: string): Promise<SeriesLoreRenameResult> {
+		if (this.characterManager) {
+			return await this.characterManager.renameAllSeriesLoreFolders(oldName, newName);
+		}
+		return { renamed: 0, failed: 0, total: 0 };
+	}
+
 
 
 
 	calculateAccurateWords(text: string): number {
-		return this.wordCounter.calculateAccurateWords(text, this.settings.wordCountMethod);
+		return this.wordCounter.calculateAccurateWords(text, this.settings.wordCountMethod, this.settings.includeFootnotes);
 	}
 
 	updateWordCount(): void {
@@ -730,10 +712,16 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 		const leaves = this.app.workspace.getLeavesOfType(STATUS_VIEW_TYPE);
 		for (const leaf of leaves) {
 			if (leaf.view instanceof WritingStatusView) {
-				void leaf.view.updateData(immediate);
-				if (includeChart) {
-					leaf.view.renderMiniChart(true);
-				}
+				void leaf.view.updateData(immediate, includeChart);
+			}
+		}
+	}
+
+	refreshStatusTimers() {
+		const leaves = this.app.workspace.getLeavesOfType(STATUS_VIEW_TYPE);
+		for (const leaf of leaves) {
+			if (leaf.view instanceof WritingStatusView) {
+				leaf.view.updateTimer();
 			}
 		}
 	}

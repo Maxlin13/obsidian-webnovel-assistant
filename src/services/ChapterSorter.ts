@@ -129,7 +129,8 @@ export class ChapterSorter {
 			return true;
 		});
 
-		targetFiles.sort((a, b) => this.compareFilesWithCustomOrder(a, b, plugin.settings.customSortOrder || {}));
+		const comparator = this.createFileComparator(plugin.settings.customSortOrder || {});
+		targetFiles.sort(comparator);
 		
 		return targetFiles;
 	}
@@ -141,7 +142,8 @@ export class ChapterSorter {
 		}
 		const pipeIndex = clean.indexOf('|');
 		if (pipeIndex !== -1) clean = clean.slice(0, pipeIndex).trim();
-		return clean.replace(/\.md$/i, '').trim();
+		// Whitespace before an explicit extension belongs to the filename.
+		return clean.replace(/\.md$/i, '');
 	}
 
 	static extractWikilinkDisplay(link: string): string {
@@ -183,6 +185,10 @@ export class ChapterSorter {
 		folderPath: string,
 		options?: { sourcePath?: string; eligibleChapters?: TFile[]; useAlias?: boolean }
 	): string {
+		// Keep the extension so list/link trimming cannot erase filename whitespace.
+		if (file.basename !== file.basename.trim()) {
+			return options?.useAlias ? `${file.path}|${file.basename}` : file.path;
+		}
 		const chapters = options?.eligibleChapters ?? this.getAllChapters(app, plugin, folderPath);
 		const sameNameCount = chapters.filter(
 			chapter => chapter.basename.toLowerCase().trim() === file.basename.toLowerCase().trim()
@@ -401,7 +407,7 @@ export class ChapterSorter {
 
 		// 没有自定义规则时，使用默认逻辑（向后兼容）
 		// 尝试匹配阿拉伯数字格式（要求至少包含前缀或单位，避免把纯数字误判为章节）
-		const arabicMatch = basename.match(/^(?:(?:第\s*|chapter\s*|ch\s*)(\d+(?:\.\d+)?)(?:[章节回卷部册篇\s-]|$)|(?:第\s*|chapter\s*|ch\s*)?(\d+(?:\.\d+)?)(?:[章节回卷部册篇]+))/i);
+		const arabicMatch = basename.match(/^(?:(?:第\s*|chapter\s*|ch\s*)(\d+(?:\.\d+)?)(?:[章节節回卷部册冊篇\s-]|$)|(?:第\s*|chapter\s*|ch\s*)?(\d+(?:\.\d+)?)(?:[章节節回卷部册冊篇]+))/i);
 		if (arabicMatch) {
 			const numStr = arabicMatch[1] || arabicMatch[2];
 			const num = parseFloat(numStr);
@@ -410,7 +416,7 @@ export class ChapterSorter {
 			}
 		}
 		// 尝试匹配中文数字格式（要求至少包含前缀或单位，避免把纯数字误判为章节）
-		const chineseMatch = basename.match(/^(?:第([零一二三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟萬〇]+)(?:[章节回卷部册篇]|$)|(?:第)?([零一二三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟萬〇]+)[章节回卷部册篇]+)/);
+		const chineseMatch = basename.match(/^(?:第([零一二三四五六七八九十百千万萬壹贰貳叁參肆伍陆陸柒捌玖拾佰仟〇]+)(?:[章节節回卷部册冊篇]|$)|(?:第)?([零一二三四五六七八九十百千万萬壹贰貳叁參肆伍陆陸柒捌玖拾佰仟〇]+)[章节節回卷部册冊篇]+)/);
 		if (chineseMatch) {
 			const numStr = chineseMatch[1] || chineseMatch[2];
 			const num = this.parseChineseNumber(numStr);
@@ -424,19 +430,14 @@ export class ChapterSorter {
 	}
 
 	/**
-	 * 智能排序比较函数
-	 * 
-	 * 排序规则：
-	 * 1. 文件夹优先于文件
-	 * 2. 按规则索引分组（规则顺序决定大块排序）
-	 * 3. 同一规则内按章节编号排序
-	 * 4. 无章节编号的文件保持原始顺序
+	 * 私有智能排序比较逻辑（接收已预先解析的章节抽取结果，避免二次提取）
 	 */
-	static compareFiles(a: TAbstractFile, b: TAbstractFile): number {
-		// 1. 提取章节编号和规则索引
-		const aChapter = ChapterSorter.extractChapterNumber(a.name);
-		const bChapter = ChapterSorter.extractChapterNumber(b.name);
-		
+	private static compareParsedFiles(
+		a: TAbstractFile,
+		b: TAbstractFile,
+		aChapter: ChapterNumberExtraction | null,
+		bChapter: ChapterNumberExtraction | null
+	): number {
 		// 2. 都有章节编号：先按规则索引排序，再按编号排序
 		if (aChapter !== null && bChapter !== null) {
 			// 先按规则索引排序（规则顺序决定大块排序）
@@ -473,19 +474,33 @@ export class ChapterSorter {
 	}
 
 	/**
-	 * 结合用户在文件浏览器中的自定义拖拽顺序，进行混合智能排序
-	 * 逻辑与 FileExplorerPatcher 完全对齐：
-	 * - 章节被打包成虚拟的 __CHAPTER_BLOCK__ 块，在自定义排序中占有一个位置
-	 * - 非章节文件拥有各自的路径作为位置
-	 * - 如果同时没有自定义顺序，章节块（0）会排在普通文件（1）前面，也就是章节在前的默认行为
+	 * 智能排序比较函数
+	 *
+	 * 排序规则：
+	 * 1. 文件夹优先于文件
+	 * 2. 按规则索引分组（规则顺序决定大块排序）
+	 * 3. 同一规则内按章节编号排序
+	 * 4. 无章节编号的文件保持原始顺序
 	 */
-	static compareFilesWithCustomOrder(a: TAbstractFile, b: TAbstractFile, customOrder: Record<string, number>): number {
-		const aChapter = this.extractChapterNumber(a.name);
-		const bChapter = this.extractChapterNumber(b.name);
+	static compareFiles(a: TAbstractFile, b: TAbstractFile): number {
+		const aChapter = ChapterSorter.extractChapterNumber(a.name);
+		const bChapter = ChapterSorter.extractChapterNumber(b.name);
+		return ChapterSorter.compareParsedFiles(a, b, aChapter, bChapter);
+	}
 
+	/**
+	 * 私有自定义排序比较逻辑（接收已预先解析的章节抽取结果）
+	 */
+	private static compareParsedFilesWithCustomOrder(
+		a: TAbstractFile,
+		b: TAbstractFile,
+		customOrder: Record<string, number>,
+		aChapter: ChapterNumberExtraction | null,
+		bChapter: ChapterNumberExtraction | null
+	): number {
 		// 如果两者都是章节，按照章节的内部智能规则对比
 		if (aChapter !== null && bChapter !== null) {
-			return this.compareFiles(a, b);
+			return this.compareParsedFiles(a, b, aChapter, bChapter);
 		}
 
 		const getSortData = (file: TAbstractFile, isChap: boolean) => {
@@ -518,16 +533,57 @@ export class ChapterSorter {
 	}
 
 	/**
+	 * 结合用户在文件浏览器中的自定义拖拽顺序，进行混合智能排序
+	 * 逻辑与 FileExplorerPatcher 完全对齐：
+	 * - 章节被打包成虚拟的 __CHAPTER_BLOCK__ 块，在自定义排序中占有一个位置
+	 * - 非章节文件拥有各自的路径作为位置
+	 * - 如果同时没有自定义顺序，章节块（0）会排在普通文件（1）前面，也就是章节在前的默认行为
+	 */
+	static compareFilesWithCustomOrder(a: TAbstractFile, b: TAbstractFile, customOrder: Record<string, number>): number {
+		const aChapter = this.extractChapterNumber(a.name);
+		const bChapter = this.extractChapterNumber(b.name);
+		return this.compareParsedFilesWithCustomOrder(a, b, customOrder, aChapter, bChapter);
+	}
+
+	/**
+	 * 创建单次排序通用的比较器工厂函数。
+	 * 在该次排序过程中按文件名缓存 extractChapterNumber 提取结果，避免 O(N log N) 重复正则匹配。
+	 */
+	static createFileComparator(
+		customOrder: Record<string, number> = {}
+	): (a: TAbstractFile, b: TAbstractFile) => number {
+		const cache = new Map<string, ChapterNumberExtraction | null>();
+		const getExtraction = (name: string): ChapterNumberExtraction | null => {
+			if (cache.has(name)) {
+				return cache.get(name)!;
+			}
+			const parsed = ChapterSorter.extractChapterNumber(name);
+			cache.set(name, parsed);
+			return parsed;
+		};
+
+		return (a: TAbstractFile, b: TAbstractFile): number => {
+			const aChapter = getExtraction(a.name);
+			const bChapter = getExtraction(b.name);
+			return ChapterSorter.compareParsedFilesWithCustomOrder(a, b, customOrder, aChapter, bChapter);
+		};
+	}
+
+	/**
 	 * 将数字转换为中文数字（支持 1-9999）
 	 */
-	static toChineseNumber(num: number, useUppercase: boolean = false): string {
+	static toChineseNumber(num: number, useUppercase: boolean = false, isTraditional: boolean = false): string {
 		if (num === 0) return '零';
 		const numStr = num.toString();
 		const chars = useUppercase 
-			? ['零', '壹', '贰', '叁', '肆', '伍', '陆', '柒', '捌', '玖']
+			? (isTraditional
+				? ['零', '壹', '貳', '參', '肆', '伍', '陸', '柒', '捌', '玖']
+				: ['零', '壹', '贰', '叁', '肆', '伍', '陆', '柒', '捌', '玖'])
 			: ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
 		const units = useUppercase
-			? ['', '拾', '佰', '仟', '万']
+			? (isTraditional
+				? ['', '拾', '佰', '仟', '萬']
+				: ['', '拾', '佰', '仟', '万'])
 			: ['', '十', '百', '千', '万'];
 		
 		let result = '';
@@ -610,8 +666,9 @@ export class ChapterSorter {
 		// 3. 中文数字格式 (如 一, 二, 十, 第一)
 		const chineseNum = this.parseChineseNumber(numStr);
 		if (chineseNum > 0) {
-			const useUppercase = /[壹贰叁肆伍陆柒捌玖拾佰仟萬]/.test(numStr);
-			const nextNumStr = this.toChineseNumber(chineseNum + 1, useUppercase);
+			const useUppercase = /[壹贰貳叁參肆伍陆陸柒捌玖拾佰仟萬]/.test(numStr);
+			const isTraditional = /[貳參陸萬]/.test(numStr);
+			const nextNumStr = this.toChineseNumber(chineseNum + 1, useUppercase, isTraditional);
 			return `${prefix}${nextNumStr}${unitAndStructural}.md`;
 		}
 
@@ -656,7 +713,7 @@ export class ChapterSorter {
 		}
 
 		// 尝试阿拉伯数字格式：第1章、第01章、Chapter 1 等
-		const arabicMatch = basename.match(/^([^0-9]*)(\d+)([章节回卷部册篇]?)(.*)$/);
+		const arabicMatch = basename.match(/^([^0-9]*)(\d+)([章节節回卷部册冊篇]?)(.*)$/);
 		if (arabicMatch) {
 			const prefix = arabicMatch[1];
 			const currentNumStr = arabicMatch[2];
@@ -685,7 +742,7 @@ export class ChapterSorter {
 		}
 
 		// 尝试中文数字格式：第一章、第二十三章 等
-		const chineseMatch = basename.match(/^([^零一二三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟萬〇]*)([零一二三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟萬〇]+)([章节回卷部册篇]?)(.*)$/);
+		const chineseMatch = basename.match(/^([^零一二三四五六七八九十百千万萬壹贰貳叁參肆伍陆陸柒捌玖拾佰仟〇]*)([零一二三四五六七八九十百千万萬壹贰貳叁參肆伍陆陸柒捌玖拾佰仟〇]+)([章节節回卷部册冊篇]?)(.*)$/);
 		if (chineseMatch) {
 			const prefix = chineseMatch[1];
 			const currentNumStr = chineseMatch[2];
@@ -694,8 +751,9 @@ export class ChapterSorter {
 			const currentNum = this.parseChineseNumber(currentNumStr);
 			if (currentNum === 0) return null;
 			
-			const useUppercase = /[壹贰叁肆伍陆柒捌玖拾佰仟萬]/.test(currentNumStr);
-			const nextNumStr = this.toChineseNumber(currentNum + 1, useUppercase);
+			const useUppercase = /[壹贰貳叁參肆伍陆陸柒捌玖拾佰仟萬]/.test(currentNumStr);
+			const isTraditional = /[貳參陸萬]/.test(currentNumStr);
+			const nextNumStr = this.toChineseNumber(currentNum + 1, useUppercase, isTraditional);
 			
 			const structuralSuffixMatch = suffix.match(/^([ \-_:：，、.)）\]】]*)/);
 			const structuralSuffix = structuralSuffixMatch ? structuralSuffixMatch[1] : '';

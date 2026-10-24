@@ -24,6 +24,8 @@ describe('WorkbenchFilterIndex helpers', () => {
 		expect(stripMarkdownFrontmatter(markdown)).toBe('正文中的线索');
 		expect(stripMarkdownFrontmatter('---\n未闭合\n正文')).toBe('---\n未闭合\n正文');
 		expect(stripMarkdownFrontmatter('# 标题\n---\n正文')).toBe('# 标题\n---\n正文');
+		expect(stripMarkdownFrontmatter('\uFEFF---\r\nsynopsis: 地下室\r\n---\r\n正文中的线索')).toBe('正文中的线索');
+		expect(stripMarkdownFrontmatter('---\nsynopsis: 地下室\n...\n正文中的线索')).toBe('正文中的线索');
 	});
 
 	it('indexes each lore entry independently up to the next level-one or level-two heading', () => {
@@ -66,6 +68,7 @@ describe('WorkbenchFilterIndex helpers', () => {
 
 		expect(results.map(file => file.basename)).toEqual(['01 林默']);
 		await index.filterChapters(files, '林默 地下室', () => '');
+		expect(await index.filterChapters(files, '林默 不存在', () => '')).toEqual([]);
 		expect(cachedRead).toHaveBeenCalledTimes(2);
 	});
 
@@ -114,5 +117,160 @@ describe('WorkbenchFilterIndex helpers', () => {
 		const aliases = new Map<string, string[]>([['林雷', ['主角', '剑圣']]]);
 
 		expect(await index.filterLoreEntries(entries, aliases, '剑圣 重剑')).toEqual(new Set(['林雷']));
+	});
+
+	it.each(['chapter', 'lore'] as const)('does not repopulate %s cache when read resolves after clear', async mode => {
+		let resolveChapterRead!: (content: string) => void;
+		const chapterReadPromise = new Promise<string>(resolve => { resolveChapterRead = resolve; });
+		const cachedRead = vi.fn((file: { path: string }) => {
+			if (file.path.includes('01')) return chapterReadPromise;
+			return Promise.resolve('other content');
+		});
+		const index = new WorkbenchFilterIndex({ vault: { cachedRead } } as never);
+		const files = [
+			{ path: '小说A/01.md', basename: '01', stat: { mtime: 1 } }
+		] as never;
+
+		const filterPromise = mode === 'chapter'
+			? index.filterChapters(files, 'keyword', () => '')
+			: index.filterLoreEntries([{ file: files[0], heading: '01' }] as never, new Map(), 'keyword');
+		index.clear();
+		resolveChapterRead('some keyword content');
+		expect(await filterPromise).toEqual(mode === 'chapter' ? [] : new Set());
+		expect(index['chapterContentCache'].size).toBe(0);
+		expect(index['loreSectionCache'].size).toBe(0);
+		expect(index['pendingReads'].size).toBe(0);
+	});
+
+	it('does not repopulate when invalidate is called during pending read', async () => {
+		let resolveChapterRead!: (content: string) => void;
+		const chapterReadPromise = new Promise<string>(resolve => { resolveChapterRead = resolve; });
+		const cachedRead = vi.fn((file: { path: string }) => {
+			if (file.path.includes('01')) return chapterReadPromise;
+			return Promise.resolve('other content');
+		});
+		const index = new WorkbenchFilterIndex({ vault: { cachedRead } } as never);
+		const files = [
+			{ path: '小说A/01.md', basename: '01', stat: { mtime: 1 } }
+		] as never;
+
+		const filterPromise = index.filterChapters(files, 'keyword', () => '');
+		index.invalidate('小说A/01.md');
+		resolveChapterRead('some keyword content');
+		await filterPromise;
+
+		expect(index['chapterContentCache'].size).toBe(0);
+		expect(index['pendingReads'].size).toBe(0);
+	});
+
+	it('does not repopulate when file mtime changes during pending read', async () => {
+		let resolveChapterRead!: (content: string) => void;
+		const chapterReadPromise = new Promise<string>(resolve => { resolveChapterRead = resolve; });
+		const cachedRead = vi.fn(() => chapterReadPromise);
+		const index = new WorkbenchFilterIndex({ vault: { cachedRead } } as never);
+		const file = { path: '小说A/01.md', basename: '01', stat: { mtime: 100 } };
+
+		const filterPromise = index.filterChapters([file] as never, 'keyword', () => '');
+		file.stat.mtime = 200; // modified on disk during read
+		resolveChapterRead('outdated content');
+		await filterPromise;
+
+		expect(index['chapterContentCache'].size).toBe(0);
+	});
+
+	it('stops old search after generation change without evaluating remaining files', async () => {
+		const cachedRead = vi.fn(async (file: { path: string }) => `content for ${file.path}`);
+		const index = new WorkbenchFilterIndex({ vault: { cachedRead } } as never);
+		const files = [
+			{ path: '小说A/01.md', basename: '01', stat: { mtime: 1 } },
+			{ path: '小说A/02.md', basename: '02', stat: { mtime: 1 } },
+			{ path: '小说A/03.md', basename: '03', stat: { mtime: 1 } }
+		] as never;
+
+		// Clear during search after first file read
+		let firstRead = true;
+		const getSynopsis = () => {
+			if (firstRead) {
+				firstRead = false;
+				index.clear(); // switches work or clears
+			}
+			return '';
+		};
+
+		const results = await index.filterChapters(files, 'content', getSynopsis);
+		expect(results).toEqual([]);
+		// Search stopped early, did not read all remaining files
+		expect(cachedRead).toHaveBeenCalledTimes(0);
+	});
+
+	it.each([
+		{
+			type: 'chapter',
+			async run(index: WorkbenchFilterIndex) {
+				const files = [
+					{ path: '小说/01.md', basename: '01', stat: { mtime: 1 } }
+				] as never;
+				return index.filterChapters(files, '01 序幕', () => '序幕');
+			},
+			expectedResults: ['01']
+		},
+		{
+			type: 'lore',
+			async run(index: WorkbenchFilterIndex) {
+				const file = { path: '小说/设定.md', basename: '设定', stat: { mtime: 1 } };
+				const entries = [
+					{ file, heading: '林默' }
+				] as never;
+				const aliases = new Map([['林默', ['阿默']]]);
+				return index.filterLoreEntries(entries, aliases, '林默 阿默');
+			},
+			expectedResults: ['林默']
+		}
+	] as const)('avoids body reads and cache allocation when metadata alone satisfies query tokens ($type)', async ({ run, expectedResults }) => {
+		const cachedRead = vi.fn(async () => '正文内容');
+		const index = new WorkbenchFilterIndex({ vault: { cachedRead } } as never);
+
+		const results = await run(index);
+		const resultList = Array.isArray(results) ? results.map((f: { basename: string }) => f.basename) : Array.from(results as Set<string>);
+		expect(resultList).toEqual(expectedResults as readonly string[]);
+		expect(cachedRead).toHaveBeenCalledTimes(0);
+		expect(index['chapterContentCache'].size).toBe(0);
+		expect(index['loreSectionCache'].size).toBe(0);
+	});
+
+	it.each(['chapter', 'lore'] as const)('uses current metadata after a delayed body read (%s)', async mode => {
+		let finishRead!: (content: string) => void;
+		const cachedRead = vi.fn(() => new Promise<string>(resolve => { finishRead = resolve; }));
+		const index = new WorkbenchFilterIndex({ vault: { cachedRead } } as never);
+		const file = { path: 'Novel/Chapter.md', basename: 'Chapter', stat: { mtime: 1 } };
+		let synopsis = 'old';
+		const aliases = new Map([['Chapter', ['old']]]);
+		const searching = mode === 'chapter'
+			? index.filterChapters([file] as never, 'updated body', () => synopsis)
+			: index.filterLoreEntries([{ file, heading: 'Chapter' }] as never, aliases, 'updated body');
+		synopsis = 'updated';
+		aliases.set('Chapter', ['updated']);
+		finishRead('body');
+		const results = await searching;
+		expect(mode === 'chapter' ? (results as typeof file[]).map(result => result.basename) : [...results]).toEqual(['Chapter']);
+	});
+
+	it.each(['chapter', 'lore'] as const)('yields every 50 items for metadata-only queries (%s)', async mode => {
+		const files = Array.from({ length: 55 }, (_, i) => ({
+			path: `小说/${i}.md`,
+			basename: `章节${i}`,
+			stat: { mtime: 1 }
+		})) as never;
+		const cachedRead = vi.fn(async () => '');
+		const index = new WorkbenchFilterIndex({ vault: { cachedRead } } as never);
+		const setTimeoutSpy = vi.spyOn(window, 'setTimeout');
+
+		const results = mode === 'chapter'
+			? await index.filterChapters(files, '章节', () => '')
+			: await index.filterLoreEntries((files as { basename: string }[]).map(file => ({ file, heading: file.basename })) as never, new Map(), '章节');
+		expect(Array.isArray(results) ? results.length : results.size).toBe(55);
+		expect(cachedRead).toHaveBeenCalledTimes(0);
+		expect(setTimeoutSpy).toHaveBeenCalled();
+		setTimeoutSpy.mockRestore();
 	});
 });

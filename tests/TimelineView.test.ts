@@ -1,6 +1,7 @@
 import { MockElement } from './mocks/MockElement';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TimelineView, type TimelineViewPlugin } from '../src/ui/TimelineView';
+import type { TimelineEntry } from '../src/services/TimelineManager';
 import type { WorkspaceLeaf } from 'obsidian';
 
 // Attach global helpers expected by Obsidian runtime
@@ -58,7 +59,14 @@ vi.mock('obsidian', () => {
 		ItemView: MockItemView,
 		Modal: class {},
 		Notice: vi.fn(),
-		setIcon: vi.fn()
+		setIcon: vi.fn(),
+		Platform: { isMobile: false },
+		Component: class {
+			load = vi.fn();
+			unload = vi.fn();
+			register = vi.fn();
+		},
+		setTooltip: vi.fn()
 	};
 });
 
@@ -80,7 +88,7 @@ describe('TimelineView', () => {
 		};
 	};
 	let mockPlugin: TimelineViewPlugin;
-	let parsedEntries: Array<{ time: string; description: string; chapter: string; type: string }>;
+	let parsedEntries: TimelineEntry[];
 
 	beforeEach(() => {
 		vi.clearAllMocks();
@@ -99,9 +107,9 @@ describe('TimelineView', () => {
 		};
 
 		parsedEntries = [
-			{ time: '第一年', description: '第一年事件', chapter: '', type: '主线' },
-			{ time: '第二年', description: '第二年事件', chapter: '', type: '主线' },
-			{ time: '第三年', description: '第三年事件', chapter: '', type: '支线' }
+			{ time: '第一年', description: '第一年事件', chapter: '', rawBlock: '', items: [{ description: '第一年事件', chapter: '', type: '主线' }] },
+			{ time: '第二年', description: '第二年事件', chapter: '', rawBlock: '', items: [{ description: '第二年事件', chapter: '', type: '主线' }] },
+			{ time: '第三年', description: '第三年事件', chapter: '', rawBlock: '', items: [{ description: '第三年事件', chapter: '', type: '支线' }] }
 		];
 
 		mockPlugin = {
@@ -124,7 +132,8 @@ describe('TimelineView', () => {
 				updateEntry: vi.fn().mockResolvedValue(''),
 				deleteEntry: vi.fn().mockResolvedValue(''),
 				moveEntry: vi.fn().mockResolvedValue('')
-			}
+			},
+			getTrackedMarkdownFiles: vi.fn().mockReturnValue([])
 		} as unknown as TimelineViewPlugin;
 	});
 
@@ -167,7 +176,7 @@ describe('TimelineView', () => {
 		await new Promise(resolve => setTimeout(resolve, 10));
 
 		expect((view as unknown as { isDescending: boolean }).isDescending).toBe(true);
-		expect(mockApp.workspace.trigger).toHaveBeenCalledWith('timeline-order-changed', true);
+		expect(mockApp.workspace.trigger).not.toHaveBeenCalledWith('timeline-order-changed', expect.anything());
 
 		// Rendered in descending order
 		const timeEls = view.containerEl.querySelectorAll('.wn-timeline-time');
@@ -189,7 +198,7 @@ describe('TimelineView', () => {
 		(deleteBtns[0] as HTMLElement | undefined)?.click();
 		await new Promise(resolve => setTimeout(resolve, 10));
 
-		expect(mockPlugin.timelineManager.deleteEntry).toHaveBeenCalledWith(2, '');
+		expect(mockPlugin.timelineManager.deleteEntry).toHaveBeenCalledWith(2, '', expect.anything());
 
 		// Click toggle again to switch back to ascending
 		const newSortToggle = view.containerEl.querySelector('.wn-timeline-sort-toggle') as HTMLElement | null;
@@ -197,11 +206,479 @@ describe('TimelineView', () => {
 		await new Promise(resolve => setTimeout(resolve, 10));
 
 		expect((view as unknown as { isDescending: boolean }).isDescending).toBe(false);
-		expect(mockApp.workspace.trigger).toHaveBeenCalledWith('timeline-order-changed', false);
+		expect(mockApp.workspace.trigger).not.toHaveBeenCalledWith('timeline-order-changed', expect.anything());
 
 		// Items in ascending mode must be draggable with drag handle
 		const ascItems = view.containerEl.querySelectorAll('.wn-timeline-item');
 		expect(ascItems[0].getAttribute('draggable')).toBe('true');
 		expect(view.containerEl.querySelector('.wn-timeline-drag-handle')).not.toBeNull();
 	});
+
+	it('filters by type locally without dispatching workspace events', async () => {
+		parsedEntries = [{
+			time: '第一天',
+			type: '主线',
+			description: '甲事件',
+			chapter: '',
+			rawBlock: '',
+			items: [{ description: '甲事件', chapter: '', type: '主线' }]
+		}, {
+			time: '第二天',
+			type: '支线',
+			description: '乙事件',
+			chapter: '',
+			rawBlock: '',
+			items: [{ description: '乙事件', chapter: '', type: '支线' }]
+		}];
+
+		const leaf = { app: mockApp } as unknown as WorkspaceLeaf;
+		const view = new TimelineView(leaf, mockPlugin);
+		await view.renderFromContent('# 时间线\n');
+
+		// Click the first specific type filter ("主线" or similar depending on options)
+		const filterRow = view.containerEl.querySelector('.wn-timeline-view-filter-row');
+		const typeBtns = filterRow?.querySelectorAll('.wn-timeline-filter-btn');
+		expect(typeBtns?.length).toBeGreaterThan(1);
+
+		(typeBtns?.[1] as HTMLElement | undefined)?.click(); // the first specific type
+		await new Promise(resolve => setTimeout(resolve, 10));
+
+		// Assert that event is not dispatched
+		expect(mockApp.workspace.trigger).not.toHaveBeenCalledWith('timeline-filter-changed', expect.anything());
+
+		// Verify filtering worked (only one entry should remain)
+		const timeEls = view.containerEl.querySelectorAll('.wn-timeline-time');
+		expect(timeEls).toHaveLength(1);
+	});
+
+	it('filters by node-level lore while keeping every sibling sub-event visible', async () => {
+		parsedEntries = [{
+			time: '第一天',
+			description: '甲事件\n乙事件',
+			chapter: '',
+			rawBlock: '',
+			lores: ['甲', '乙'],
+			items: [
+				{ description: '甲事件', chapter: '', type: '主线' },
+				{ description: '乙事件', chapter: '', type: '主线' }
+			]
+		}];
+
+		const leaf = { app: mockApp } as unknown as WorkspaceLeaf;
+		const view = new TimelineView(leaf, mockPlugin);
+		await view.renderFromContent('# 时间线\n');
+
+		const loreRow = view.containerEl.querySelector('.wn-timeline-view-lore-filter-row');
+		expect(loreRow).not.toBeNull();
+		expect(loreRow?.children).toHaveLength(3);
+
+		(loreRow?.children[2] as HTMLElement | undefined)?.click();
+		await new Promise(resolve => setTimeout(resolve, 10));
+
+		expect(mockApp.workspace.trigger).not.toHaveBeenCalledWith('timeline-lore-filter-changed', expect.anything());
+		const renderedItems = view.containerEl.querySelectorAll('.wn-timeline-list-item');
+		expect(renderedItems).toHaveLength(2);
+		expect(renderedItems[0].querySelector('.wn-timeline-desc-text')?.textContent).toBe('甲事件');
+		expect(renderedItems[1].querySelector('.wn-timeline-desc-text')?.textContent).toBe('乙事件');
+	});
+
+	it('displays one type per node and filters same-name nodes by type', async () => {
+		parsedEntries = [{
+			time: '第一天',
+			type: '主线',
+			description: '主线事件',
+			chapter: '',
+			rawBlock: '',
+			items: [{ description: '主线事件描述', chapter: '' }]
+		}, {
+			time: '第一天', type: '支线', description: '支线事件', chapter: '', rawBlock: '',
+			items: [{ description: '支线事件描述', chapter: '' }]
+		}];
+
+		const leaf = { app: mockApp } as unknown as WorkspaceLeaf;
+		const view = new TimelineView(leaf, mockPlugin);
+		await view.renderFromContent('# 时间线\n');
+
+		// 1. In 'all' view: both items rendered, footer shows both type tags
+		const allItems = view.containerEl.querySelectorAll('.wn-timeline-list-item');
+		expect(allItems).toHaveLength(2);
+		const footerTags = Array.from(view.containerEl.querySelectorAll('.wn-timeline-type-tag'));
+		expect(footerTags.map(t => t.textContent)).toEqual(['主线', '支线']);
+
+		// 2. Click '支线' filter button
+		const filterRow = view.containerEl.querySelector('.wn-timeline-view-filter-row');
+		const typeBtns = Array.from(filterRow?.querySelectorAll('.wn-timeline-filter-btn') || []);
+		const subBtn = typeBtns.find(b => b.textContent === '支线');
+		expect(subBtn).toBeDefined();
+		(subBtn as HTMLElement).click();
+		await new Promise(resolve => setTimeout(resolve, 10));
+
+		// Only '支线' item should be rendered
+		const subItems = view.containerEl.querySelectorAll('.wn-timeline-list-item');
+		expect(subItems).toHaveLength(1);
+		expect(subItems[0].querySelector('.wn-timeline-desc-text')?.textContent).toBe('支线事件描述');
+	});
+
+	it('renders chapter link intact for comma-bearing chapter without splitting', async () => {
+		parsedEntries = [{
+			time: '第一天',
+			description: '测试事件',
+			chapter: '["Chapter 1, Hello"]',
+			rawBlock: '',
+			items: [{ description: '测试事件', chapter: '["Chapter 1, Hello"]' }]
+		}];
+
+		const leaf = { app: mockApp } as unknown as WorkspaceLeaf;
+		const view = new TimelineView(leaf, mockPlugin);
+		await view.renderFromContent('# 时间线\n');
+
+		const links = view.containerEl.querySelectorAll('.wn-timeline-chapter-link');
+		expect(links).toHaveLength(1);
+		expect(links[0].textContent).toBe('Chapter 1, Hello');
+	});
+
+	it('supports multi-selecting types with OR logic, deselecting, and All clearing only types without affecting lore', async () => {
+		parsedEntries = [
+			{
+				time: '第一天',
+				type: '主线',
+				description: '主线甲',
+				chapter: '',
+				rawBlock: '',
+				lores: ['角色A'],
+				items: [{ description: '主线甲', chapter: '' }]
+			},
+			{
+				time: '第二天',
+				type: '支线',
+				description: '支线乙',
+				chapter: '',
+				rawBlock: '',
+				lores: ['角色B'],
+				items: [{ description: '支线乙', chapter: '' }]
+			},
+			{
+				time: '第三天',
+				type: '日常',
+				description: '日常丙',
+				chapter: '',
+				rawBlock: '',
+				lores: ['角色A'],
+				items: [{ description: '日常丙', chapter: '' }]
+			}
+		];
+
+		const leaf = { app: mockApp } as unknown as WorkspaceLeaf;
+		const view = new TimelineView(leaf, mockPlugin);
+		await view.renderFromContent('# 时间线\n');
+
+		const typeRow = view.containerEl.querySelector('.wn-timeline-view-type-filter-row');
+		expect(typeRow).not.toBeNull();
+		const getFilterButton = (rowSelector: string, label: string): HTMLElement => {
+			const row = view.containerEl.querySelector(rowSelector);
+			const button = Array.from(row?.querySelectorAll('.wn-timeline-filter-btn') || []).find(b => b.textContent === label);
+			expect(button).toBeDefined();
+			return button as HTMLElement;
+		};
+		const getTypeButton = (label: string) => getFilterButton('.wn-timeline-view-type-filter-row', label);
+
+		// 1. Click '主线' -> selects '主线'
+		getTypeButton('主线').click();
+		await new Promise(resolve => setTimeout(resolve, 10));
+		let rendered = view.containerEl.querySelectorAll('.wn-timeline-item');
+		expect(rendered).toHaveLength(1);
+		expect(rendered[0].querySelector('.wn-timeline-desc-text')?.textContent).toBe('主线甲');
+
+		// 2. Click '支线' -> both '主线' and '支线' selected (OR)
+		getTypeButton('支线').click();
+		await new Promise(resolve => setTimeout(resolve, 10));
+		rendered = view.containerEl.querySelectorAll('.wn-timeline-item');
+		expect(rendered).toHaveLength(2);
+		expect(rendered[0].querySelector('.wn-timeline-desc-text')?.textContent).toBe('主线甲');
+		expect(rendered[1].querySelector('.wn-timeline-desc-text')?.textContent).toBe('支线乙');
+		expect(getTypeButton('主线').getAttribute('aria-pressed')).toBe('true');
+		expect(getTypeButton('支线').getAttribute('aria-pressed')).toBe('true');
+
+		// 3. Also select lore '角色A' -> (主线 OR 支线) AND 角色A => only '主线甲'
+		getFilterButton('.wn-timeline-view-lore-filter-row', '角色A').click();
+		await new Promise(resolve => setTimeout(resolve, 10));
+		rendered = view.containerEl.querySelectorAll('.wn-timeline-item');
+		expect(rendered).toHaveLength(1);
+		expect(rendered[0].querySelector('.wn-timeline-desc-text')?.textContent).toBe('主线甲');
+
+		// 4. Click 'common.all-types' -> clears type filter ONLY, lore filter '角色A' remains active
+		// Under 'all types' AND '角色A': matches '主线甲' (day 1) and '日常丙' (day 3)
+		getTypeButton('common.all-types').click();
+		await new Promise(resolve => setTimeout(resolve, 10));
+		rendered = view.containerEl.querySelectorAll('.wn-timeline-item');
+		expect(rendered).toHaveLength(2);
+		expect(rendered[0].querySelector('.wn-timeline-desc-text')?.textContent).toBe('主线甲');
+		expect(rendered[1].querySelector('.wn-timeline-desc-text')?.textContent).toBe('日常丙');
+
+		// 5. Deselect / toggle '主线' test:
+		// First select 主线 and 支线 again
+		getTypeButton('主线').click();
+		await new Promise(resolve => setTimeout(resolve, 10));
+		getTypeButton('支线').click();
+		await new Promise(resolve => setTimeout(resolve, 10));
+		// Now clear lore to All
+		getFilterButton('.wn-timeline-view-lore-filter-row', 'common.all-lore').click();
+		await new Promise(resolve => setTimeout(resolve, 10));
+		// Now toggle off 主线 -> only 支线 remains
+		getTypeButton('主线').click();
+		await new Promise(resolve => setTimeout(resolve, 10));
+		rendered = view.containerEl.querySelectorAll('.wn-timeline-item');
+		expect(rendered).toHaveLength(1);
+		expect(rendered[0].querySelector('.wn-timeline-desc-text')?.textContent).toBe('支线乙');
+
+		getTypeButton('支线').click();
+		await new Promise(resolve => setTimeout(resolve, 10));
+		expect(view.containerEl.querySelectorAll('.wn-timeline-item')).toHaveLength(3);
+		expect(getTypeButton('common.all-types').getAttribute('aria-pressed')).toBe('true');
+	});
+
+	it('clears type and lore filter selections on folder change', async () => {
+		parsedEntries = [
+			{ time: '第一天', type: '主线', description: '甲', chapter: '', rawBlock: '', items: [] }
+		];
+		const leaf = { app: mockApp } as unknown as WorkspaceLeaf;
+		const view = new TimelineView(leaf, mockPlugin);
+		await view.renderFromContent('# 时间线\n');
+
+		// Set selections
+		(view as unknown as { selectedTypes: Set<string>; selectedLores: Set<string> }).selectedTypes = new Set(['主线']);
+		(view as unknown as { selectedLores: Set<string> }).selectedLores = new Set(['角色A']);
+
+		// Trigger folder change
+		await (view as unknown as { onFolderChange: () => Promise<void> }).onFolderChange();
+
+		expect((view as unknown as { selectedTypes: Set<string> }).selectedTypes.size).toBe(0);
+		expect((view as unknown as { selectedLores: Set<string> }).selectedLores.size).toBe(0);
+	});
+
+	it('preserves correct source indices for edit and delete on same-name nodes with reversed order and combined filters', async () => {
+		parsedEntries = [
+			{
+				time: '同一个时间',
+				type: '主线',
+				description: '第一条原始事件',
+				chapter: '',
+				rawBlock: '',
+				lores: ['角色A'],
+				items: [{ description: '第一条原始事件', chapter: '' }]
+			},
+			{
+				time: '同一个时间',
+				type: '支线',
+				description: '第二条原始事件',
+				chapter: '',
+				rawBlock: '',
+				lores: ['角色B'],
+				items: [{ description: '第二条原始事件', chapter: '' }]
+			},
+			{
+				time: '同一个时间',
+				type: '主线',
+				description: '第三条原始事件',
+				chapter: '',
+				rawBlock: '',
+				lores: ['角色A'],
+				items: [{ description: '第三条原始事件', chapter: '' }]
+			}
+		];
+
+		const leaf = { app: mockApp } as unknown as WorkspaceLeaf;
+		const view = new TimelineView(leaf, mockPlugin);
+		await view.renderFromContent('# 时间线\n');
+
+		// Select both types, then combine with lore A to retain source indices 0 and 2.
+		const typeRow = view.containerEl.querySelector('.wn-timeline-view-type-filter-row');
+		const mainBtn = Array.from(typeRow?.querySelectorAll('.wn-timeline-filter-btn') || []).find(b => b.textContent === '主线');
+		(mainBtn as HTMLElement).click();
+		await new Promise(resolve => setTimeout(resolve, 10));
+		const subBtn = Array.from(view.containerEl.querySelector('.wn-timeline-view-type-filter-row')?.querySelectorAll('.wn-timeline-filter-btn') || []).find(b => b.textContent === '支线');
+		(subBtn as HTMLElement).click();
+		await new Promise(resolve => setTimeout(resolve, 10));
+		const loreBtn = Array.from(view.containerEl.querySelector('.wn-timeline-view-lore-filter-row')?.querySelectorAll('.wn-timeline-filter-btn') || []).find(b => b.textContent === '角色A');
+		(loreBtn as HTMLElement).click();
+		await new Promise(resolve => setTimeout(resolve, 10));
+
+		// Switch to descending sort: items order becomes index 2 then index 0
+		const sortToggle = view.containerEl.querySelector('.wn-timeline-sort-toggle') as HTMLElement;
+		sortToggle.click();
+		await new Promise(resolve => setTimeout(resolve, 10));
+
+		const rendered = view.containerEl.querySelectorAll('.wn-timeline-item');
+		expect(rendered).toHaveLength(2);
+		// First rendered in descending is index 2 ("第三条原始事件")
+		expect(rendered[0].getAttribute('data-index')).toBe('2');
+		expect(rendered[1].getAttribute('data-index')).toBe('0');
+
+		// Click edit on the second rendered item (which is index 0 in parsedEntries)
+		const editBtns = view.containerEl.querySelectorAll('.wn-timeline-action-btn');
+		const editButtons = Array.from(editBtns).filter(b => b.textContent === 'common.edit');
+		expect(editButtons).toHaveLength(2);
+		(editButtons[1] as HTMLElement).click();
+		await new Promise(resolve => setTimeout(resolve, 10));
+		expect((view as unknown as { editingIndex: number }).editingIndex).toBe(0);
+
+		// Click delete on the first rendered item (which is index 2 in parsedEntries)
+		const deleteBtns = view.containerEl.querySelectorAll('.timeline-delete-btn');
+		(deleteBtns[0] as HTMLElement).click();
+		await new Promise(resolve => setTimeout(resolve, 10));
+		expect(mockPlugin.timelineManager.deleteEntry).toHaveBeenCalledWith(2, '', expect.anything());
+	});
+
+	it('supports selecting an actual custom type named "all"', async () => {
+		parsedEntries = [
+			{ time: 'Day 1', type: 'Main', description: 'Main desc', chapter: '', rawBlock: '', items: [] },
+			{ time: 'Day 2', type: 'all', description: 'Actual all type desc', chapter: '', rawBlock: '', items: [] }
+		];
+		const leaf = { app: mockApp } as unknown as WorkspaceLeaf;
+		const view = new TimelineView(leaf, mockPlugin);
+		await view.renderFromContent('# 时间线\n');
+
+		const typeRow = view.containerEl.querySelector('.wn-timeline-view-type-filter-row');
+		const customAllBtn = Array.from(typeRow?.querySelectorAll('.wn-timeline-filter-btn') || []).find(b => b.textContent === 'all');
+		expect(customAllBtn).toBeDefined();
+
+		(customAllBtn as HTMLElement).click();
+		await new Promise(resolve => setTimeout(resolve, 10));
+
+		const rendered = view.containerEl.querySelectorAll('.wn-timeline-item');
+		expect(rendered).toHaveLength(1);
+		expect(rendered[0].querySelector('.wn-timeline-time')?.textContent).toBe('Day 2');
+	});
+
+	it('discards delayed read results when switching to another folder', async () => {
+		const leaf = { app: mockApp } as unknown as WorkspaceLeaf;
+		const view = new TimelineView(leaf, mockPlugin);
+
+		let resolveA!: (content: string) => void;
+		const readPromiseA = new Promise<string>((resolve) => { resolveA = resolve; });
+
+		// Read for folder A is delayed
+		mockApp.vault.read.mockImplementationOnce(() => readPromiseA);
+		mockPlugin.timelineManager.getTimelineFile = vi.fn().mockImplementation((folder: string) => {
+			return { path: `${folder}/时间线.md` };
+		});
+		mockPlugin.timelineManager.parseEntries = vi.fn().mockImplementation((content: string, folder: string) => {
+			return content.includes(' B')
+				? [{ time: 'Year B', description: 'Event B', chapter: '', rawBlock: '', items: [] }]
+				: [{ time: 'Year A', description: 'Event A', chapter: '', rawBlock: '', items: [] }];
+		});
+
+		view.currentFolder = 'FolderA';
+		const refreshA = view.refresh();
+
+		// User switches to FolderB and refresh completes
+		mockApp.vault.read.mockResolvedValueOnce('# 时间线 B\n');
+		view.currentFolder = 'FolderB';
+		await view.refresh();
+
+		// At this point, FolderB should be rendered
+		const headerFolder = view.containerEl.querySelector('.wn-timeline-view-folder');
+		expect(headerFolder?.textContent).toBe('FolderB');
+		let times = view.containerEl.querySelectorAll('.wn-timeline-time');
+		expect(times[0]?.textContent).toBe('Year B');
+
+		// Now the delayed read for FolderA resolves
+		resolveA('# 时间线 A\n');
+		await refreshA;
+
+		// Stale FolderA read must NOT overwrite FolderB
+		expect(view.containerEl.querySelector('.wn-timeline-view-folder')?.textContent).toBe('FolderB');
+		times = view.containerEl.querySelectorAll('.wn-timeline-time');
+		expect(times[0]?.textContent).toBe('Year B');
+	});
+
+	it('discards older read when switching A -> B -> A before older read completes', async () => {
+		const leaf = { app: mockApp } as unknown as WorkspaceLeaf;
+		const view = new TimelineView(leaf, mockPlugin);
+
+		let resolveFirstA!: (content: string) => void;
+		const firstReadPromise = new Promise<string>((resolve) => { resolveFirstA = resolve; });
+
+		mockPlugin.timelineManager.getTimelineFile = vi.fn().mockReturnValue({ path: '时间线.md' });
+		mockPlugin.timelineManager.parseEntries = vi.fn().mockImplementation((content: string) => {
+			return [{ time: content.trim(), description: 'Desc', chapter: '', rawBlock: '', items: [] }];
+		});
+
+		mockApp.vault.read.mockImplementationOnce(() => firstReadPromise);
+		view.currentFolder = 'FolderA';
+		const firstRefresh = view.refresh();
+
+		// Switch to B then back to A
+		view.currentFolder = 'FolderB';
+		mockApp.vault.read.mockResolvedValueOnce('Version B');
+		await view.refresh();
+
+		view.currentFolder = 'FolderA';
+		mockApp.vault.read.mockResolvedValueOnce('Version A New');
+		await view.refresh();
+
+		expect(view.containerEl.querySelector('.wn-timeline-time')?.textContent).toBe('Version A New');
+
+		// Now the first delayed read completes
+		resolveFirstA('Version A Old');
+		await firstRefresh;
+
+		// Must still be Version A New, not overwritten by Version A Old
+		expect(view.containerEl.querySelector('.wn-timeline-time')?.textContent).toBe('Version A New');
+	});
+
+	it('discards pending read and does not render if view is closed', async () => {
+		const leaf = { app: mockApp } as unknown as WorkspaceLeaf;
+		const view = new TimelineView(leaf, mockPlugin);
+
+		let resolveRead!: (content: string) => void;
+		mockApp.vault.read.mockImplementationOnce(() => new Promise((resolve) => { resolveRead = resolve; }));
+
+		view.currentFolder = 'FolderA';
+		const refreshPromise = view.refresh();
+
+		// Close view before read resolves
+		await view.onClose();
+
+		// Now resolve read
+		resolveRead('# 时间线\n');
+		await refreshPromise;
+
+		// Container should not have rendered timeline items
+		expect(view.containerEl.querySelectorAll('.wn-timeline-item')).toHaveLength(0);
+	});
+	it('does not render a completed old action after A -> B -> A or a newer direct render', async () => {
+		const view = new TimelineView({ app: mockApp } as unknown as WorkspaceLeaf, mockPlugin);
+		mockPlugin.timelineManager.parseEntries = vi.fn((content: string) => [{ time: content, description: 'event', chapter: '', rawBlock: '' }]);
+		let finishDelete!: (content: string) => void;
+		const deletion = new Promise<string>(resolve => { finishDelete = resolve; });
+		mockPlugin.timelineManager.deleteEntry = vi.fn(() => deletion);
+		view.currentFolder = 'A';
+		await view.renderFromContent('A initial');
+		const button = view.containerEl.querySelector('.timeline-delete-btn') as unknown as MockElement;
+		button.click();
+		view.currentFolder = 'B';
+		await view.renderFromContent('B fresh');
+		view.currentFolder = 'A';
+		await view.renderFromContent('A fresh');
+		finishDelete('A stale');
+		await deletion;
+		for (let i = 0; i < 4; i++) await Promise.resolve();
+		expect(mockPlugin.timelineManager.deleteEntry).toHaveBeenCalledWith(0, 'A', expect.objectContaining({ time: 'A initial' }));
+		expect(view.containerEl.querySelector('.wn-timeline-time')?.textContent).toBe('A fresh');
+	});
+
+	it('invalidates an earlier read when an action renders a newer result', async () => {
+		const view = new TimelineView({ app: mockApp } as unknown as WorkspaceLeaf, mockPlugin);
+		view.currentFolder = 'A';
+		let finishRead!: (content: string) => void;
+		mockApp.vault.read.mockImplementationOnce(() => new Promise<string>(resolve => { finishRead = resolve; }));
+		mockPlugin.timelineManager.parseEntries = vi.fn((content: string) => [{ time: content, description: 'event', chapter: '', rawBlock: '' }]);
+		const pending = view.refresh();
+		await view.renderFromContent('saved result');
+		finishRead('old read');
+		await pending;
+		expect(view.containerEl.querySelector('.wn-timeline-time')?.textContent).toBe('saved result');
+	});
+
 });

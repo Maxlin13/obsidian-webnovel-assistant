@@ -80,7 +80,7 @@ export const TRACKING_CONFIG = {
 // ==========================================
 export const CHINESE_NUMBERS = {
 	'零': 0, '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9, '十': 10,
-	'〇': 0, '壹': 1, '贰': 2, '叁': 3, '肆': 4, '伍': 5, '陆': 6, '柒': 7, '捌': 8, '玖': 9, '拾': 10,
+	'〇': 0, '壹': 1, '贰': 2, '貳': 2, '叁': 3, '參': 3, '肆': 4, '伍': 5, '陆': 6, '陸': 6, '柒': 7, '捌': 8, '玖': 9, '拾': 10,
 	'百': 100, '佰': 100, '千': 1000, '仟': 1000, '万': 10000, '萬': 10000
 } as const;
 
@@ -155,18 +155,17 @@ export const REGEX_PATTERNS = {
 	QUOTE: /^>\s?/gm,
 	/** 分隔线（gm 标志，保持不变） */
 	SEPARATOR: /^[-*_]{3,}\s*$/gm,
+	// Line-local whitespace avoids rescanning preserved code-block newlines.
 	/** 无序列表符号（gm 标志，保持不变） */
-	UNORDERED_LIST: /^[\s]*[-*+]\s/gm,
+	UNORDERED_LIST: /^[ \t]*[-*+][ \t]/gm,
 	/** 有序列表符号（gm 标志，保持不变） */
-	ORDERED_LIST: /^[\s]*\d+\.\s/gm,
+	ORDERED_LIST: /^[ \t]*\d+\.[ \t]/gm,
 	/** 删除线（工厂函数，避免 g 标志状态残留） */
 	STRIKETHROUGH: () => /~~(.*?)~~/g,
-	/** 脚注引用标记（工厂函数，避免 g 标志状态残留） */
-	FOOTNOTE_REF: () => /\[\^[^\]]+\]/g,
 	/** 任务列表标记（gm 标志，保持不变） */
-	TASK_LIST: /^[\s]*[-*+]\s\[[ xX]\]\s/gm,
+	TASK_LIST: /^[ \t]*[-*+][ \t]\[[ xX]\][ \t]/gm,
 	/** 表格分隔行（gm 标志，保持不变） */
-	TABLE_SEPARATOR: /^\|?[\s:]*-{3,}[\s:]*(?:\|[\s:]*-{3,}[\s:]*)*\|?\s*$/gm,
+	TABLE_SEPARATOR: /^\|?[ \t:]*-{3,}[ \t:]*(?:\|[ \t:]*-{3,}[ \t:]*)*\|?[ \t]*$/gm,
 	/** 空白字符（工厂函数，避免 g 标志状态残留） */
 	WHITESPACE: () => /\s+/g,
 	/** 中日韩字符（工厂函数，避免 g 标志状态残留） */
@@ -251,6 +250,7 @@ export const DEFAULT_PROOFREADING_SETTINGS: ProofreadingSettings = {
 export const DEFAULT_SETTINGS: AccurateCountSettings = {
 	language: 'auto',
 	wordCountMethod: 'standard',
+	includeFootnotes: false,
 	defaultGoal: 3000,
 	dailyGoal: 5000,
 	showGoal: false,
@@ -349,6 +349,14 @@ export const DEFAULT_SETTINGS: AccurateCountSettings = {
 		immersiveLeftInternalSizes: [],
 		immersiveRightInternalSizes: [],
 
+		collapsedRegions: {
+			top: false,
+			bottom: false,
+			left: false,
+			right: false,
+		},
+		allRegionsHidden: false,
+
 		immersiveShowTotalTime: true,
 		immersiveShowFocusTime: true,
 		immersiveShowSlackTime: true,
@@ -362,6 +370,7 @@ export const DEFAULT_SETTINGS: AccurateCountSettings = {
 
 		immersiveNoteFontSize: 14,
 		immersiveLayout: null,
+		workReferencePaths: {},
 
 		typewriterEnabled: false,
 		typewriterCenterOffset: 0,
@@ -405,7 +414,12 @@ export const DEFAULT_SETTINGS: AccurateCountSettings = {
 		journey: true,
 	},
 	loreFolderName: '设定',
+	seriesLoreFolderName: '系列',
 	lorePopoverCollapse: false,
+	loreCardPreviewEnabled: false,
+	loreCardHoverPreview: false,
+	loreCardPreviewPersistent: false,
+	loreCardPreviewMaxCount: 3,
 	enableMobileLorePopover: false,
 	loreGraphAutoLinkMentions: false,
 	loreGraphEnableGlobal: false,

@@ -9,6 +9,7 @@ import { t } from '../i18n';
 import type { AccurateCountSettings } from '../types/settings';
 import type { CacheManager } from '../services/CacheManager';
 import type { ForeshadowingManager } from '../services/ForeshadowingManager';
+import type { ImmersiveModeManager } from './ImmersiveModeManager';
 
 export type ImmersiveChapterListSettings = Pick<
 	AccurateCountSettings,
@@ -41,6 +42,7 @@ export interface ImmersiveChapterListViewPlugin
 	settings: ImmersiveChapterListSettings;
 	cacheManager: ImmersiveChapterListCacheManager;
 	foreshadowingManager?: ImmersiveChapterListForeshadowingManager;
+	immersiveModeManager?: Pick<ImmersiveModeManager, 'openReferenceFile' | 'registerImmersiveLeaf'>;
 	saveSettings(): Promise<void>;
 }
 
@@ -48,6 +50,12 @@ export class ImmersiveChapterListView extends ItemView {
 	plugin: ImmersiveChapterListViewPlugin;
 	private lastScrollTop: number = 0;
 	private isInitialLoad: boolean = true;
+	private isClosed: boolean = false;
+	private refreshGeneration: number = 0;
+	private retryTimer: number | null = null;
+	private retryWindow: Window | null = null;
+	private scrollRafId: number | null = null;
+	private scrollRafWindow: Window | null = null;
 
 	constructor(leaf: WorkspaceLeaf, plugin: ImmersiveChapterListViewPlugin) {
 		super(leaf);
@@ -67,6 +75,7 @@ export class ImmersiveChapterListView extends ItemView {
 	}
 
 	async onOpen() {
+		this.isClosed = false;
 		void this.refresh();
 		
 		// 仅轻量更新主编辑与参考文档高亮，避免全量清空 DOM 导致卡顿
@@ -155,6 +164,12 @@ export class ImmersiveChapterListView extends ItemView {
 	}
 
 	public async refresh() {
+		this.cancelRetryTimer();
+		this.cancelScrollRaf();
+
+		const currentGen = ++this.refreshGeneration;
+		if (this.isClosed) return;
+
 		const { containerEl } = this;
 		
 		containerEl.empty();
@@ -167,9 +182,16 @@ export class ImmersiveChapterListView extends ItemView {
 		const context = this.resolveListContext();
 		if (!context) {
 			listContainer.createEl('p', { text: t('immersive.loading-folder'), cls: 'immersive-empty-text' });
-			window.setTimeout(() => {
-				if (this.app.workspace.getActiveFile()) void this.refresh();
-			}, 1000);
+			const win = this.containerEl?.ownerDocument?.defaultView;
+			if (win && !this.isClosed) {
+				this.retryWindow = win;
+				this.retryTimer = win.setTimeout(() => {
+					if (this.isClosed || currentGen !== this.refreshGeneration) return;
+					this.retryTimer = null;
+					this.retryWindow = null;
+					if (this.app.workspace.getActiveFile()) void this.refresh();
+				}, 1000);
+			}
 			return;
 		}
 
@@ -186,22 +208,33 @@ export class ImmersiveChapterListView extends ItemView {
 			? await this.plugin.foreshadowingManager.buildChapterForeshadowingMap(fmFolder, allMdFiles, this.app.vault)
 			: new Map<string, ParsedForeshadowingEntry[]>();
 
+		if (this.isClosed || currentGen !== this.refreshGeneration) {
+			return;
+		}
+
 		const mainFile = this.getMarkdownFile(this.getMainEditorLeaf());
 		const referenceFile = this.getMarkdownFile(this.getReferenceViewLeaf());
 		const state = { activeItemEl: null as HTMLElement | null };
 
 		this.renderFolderRecursively(currentFolder, listContainer, foreshadowingMap, mainFile, referenceFile, state, bookPath);
 
-		window.requestAnimationFrame(() => {
-			if (listContainer) {
-				if (this.isInitialLoad && state.activeItemEl) {
-					state.activeItemEl.scrollIntoView({ block: 'center', behavior: 'smooth' });
-					this.isInitialLoad = false;
-				} else {
-					listContainer.scrollTop = this.lastScrollTop;
+		const win = this.containerEl?.ownerDocument?.defaultView;
+		if (win && !this.isClosed && currentGen === this.refreshGeneration) {
+			this.scrollRafWindow = win;
+			this.scrollRafId = win.requestAnimationFrame(() => {
+				if (this.isClosed || currentGen !== this.refreshGeneration) return;
+				this.scrollRafId = null;
+				this.scrollRafWindow = null;
+				if (listContainer) {
+					if (this.isInitialLoad && state.activeItemEl) {
+						state.activeItemEl.scrollIntoView({ block: 'center', behavior: 'smooth' });
+						this.isInitialLoad = false;
+					} else {
+						listContainer.scrollTop = this.lastScrollTop;
+					}
 				}
-			}
-		});
+			});
+		}
 	}
 
 	private renderFolderRecursively(
@@ -217,7 +250,8 @@ export class ImmersiveChapterListView extends ItemView {
 
 		if (this.plugin.settings.enableSmartChapterSort) {
 			const customOrder = this.plugin.settings.customSortOrder || {};
-			children.sort((a, b) => ChapterSorter.compareFilesWithCustomOrder(a, b, customOrder));
+			const comparator = ChapterSorter.createFileComparator(customOrder);
+			children.sort(comparator);
 		} else {
 			children.sort((a, b) => {
 				const aIsFolder = a instanceof TFolder;
@@ -303,6 +337,7 @@ export class ImmersiveChapterListView extends ItemView {
 						if (mainLeaf) {
 							refLeaf = this.app.workspace.createLeafBySplit(mainLeaf, 'vertical', false);
 							refLeaf.containerEl.classList.add('immersive-reference-view');
+							this.plugin.immersiveModeManager?.registerImmersiveLeaf(refLeaf);
 							
 							if (!this.plugin.settings.immersive.immersiveRightSlots.includes('reference-view')) {
 								this.plugin.settings.immersive.immersiveRightSlots.push('reference-view');
@@ -313,18 +348,45 @@ export class ImmersiveChapterListView extends ItemView {
 					
 					if (refLeaf) {
 						refLeaf.containerEl.classList.add('immersive-reference-view');
-						void refLeaf.openFile(file, { active: false, state: { mode: 'preview' } }).then(() => {
-							if (refLeaf) {
-								refLeaf.containerEl.classList.add('immersive-reference-view');
-								this.updateActiveHighlight();
-							}
-						});
+						const imm = this.plugin.immersiveModeManager;
+						if (imm && typeof imm.openReferenceFile === 'function') {
+							void imm.openReferenceFile(file, refLeaf);
+						} else {
+							void refLeaf.openFile(file, { active: false, state: { mode: 'preview' } }).then(() => {
+								if (refLeaf) {
+									refLeaf.containerEl.classList.add('immersive-reference-view');
+									this.updateActiveHighlight();
+								}
+							});
+						}
 					}
 				});
 			}
 		}
 	}
 
+	private cancelRetryTimer(): void {
+		if (this.retryTimer !== null) {
+			const win = this.retryWindow ?? this.containerEl?.ownerDocument?.defaultView;
+			win?.clearTimeout(this.retryTimer);
+			this.retryTimer = null;
+			this.retryWindow = null;
+		}
+	}
+
+	private cancelScrollRaf(): void {
+		if (this.scrollRafId !== null) {
+			const win = this.scrollRafWindow ?? this.containerEl?.ownerDocument?.defaultView;
+			win?.cancelAnimationFrame(this.scrollRafId);
+			this.scrollRafId = null;
+			this.scrollRafWindow = null;
+		}
+	}
+
 	async onClose() {
+		this.isClosed = true;
+		this.refreshGeneration++;
+		this.cancelRetryTimer();
+		this.cancelScrollRaf();
 	}
 }

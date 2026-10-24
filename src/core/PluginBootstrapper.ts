@@ -35,7 +35,9 @@ import { ObsOverlayServer } from '../services/ObsServer';
 import { MobileFloatingStats } from '../ui/MobileFloatingStats';
 import { ProofreadingManager } from '../services/ProofreadingManager';
 import { WritingJourneyService } from '../services/WritingJourneyService';
+import { ImmersiveReferenceManager } from '../services/ImmersiveReferenceManager';
 import { Logger } from '../utils/Logger';
+import { LoreCardRenderer } from '../ui/components/LoreCardRenderer';
 
 /**
  * 启动宿主插件类型
@@ -167,12 +169,15 @@ export class PluginBootstrapper {
 			this.plugin.registerEvent(this.plugin.app.workspace.on('webnovel:tasks-changed', () => {
 				this.plugin.refreshStatusViews(false, true);
 				if (this.plugin.settings.enableHomepage) {
-					this.plugin.homepageManager?.refreshHomepageViews();
+					void this.plugin.homepageManager?.refreshHomepageViews();
 				}
 			}));
 			this.plugin.registerEvent(this.plugin.app.workspace.on('active-leaf-change', () => {
 				void this.plugin.editorTracker.handleFileChange();
 				this.plugin.homepageManager?.handleViewMode();
+			}));
+			this.plugin.registerEvent(this.plugin.app.workspace.on('file-open', () => {
+				void this.plugin.editorTracker.handleFileChange();
 			}));
 			this.plugin.registerEvent(this.plugin.app.metadataCache.on('changed', (file) => {
 				if (file instanceof TFile && !this.plugin.cacheManager.isFileInWorkspace(file)) return;
@@ -276,6 +281,7 @@ export class PluginBootstrapper {
 		this.services.register('ChapterMergeManager', new ChapterMergeManager(this.plugin));
 		this.services.register('FileExplorerPatcher', new FileExplorerPatcher(this.plugin.app, this.plugin));
 		this.services.register('WordCounter', new WordCounter());
+		this.services.register('ImmersiveReferenceManager', new ImmersiveReferenceManager(this.plugin.app, this.plugin));
 		this.services.register('ImmersiveModeManager', new ImmersiveModeManager(this.plugin.app, this.plugin));
 		this.services.register('CommandManager', new CommandManager(this.plugin));
 		this.services.register('ViewManager', new ViewManager(this.plugin));
@@ -436,8 +442,7 @@ export class PluginBootstrapper {
 			});
 		}));
 		this.plugin.registerEvent(this.plugin.app.workspace.on('webnovel-workbench-book-changed', () => {
-			this.plugin.refreshStatusViews();
-			void this.plugin.editorTracker.handleFileChange();
+			this.plugin.mobileFloatingStats?.update();
 		}));
 		this.plugin.registerEvent(this.plugin.app.workspace.on('active-leaf-change', () => {
 			this.plugin.mobileFloatingStats?.update();
@@ -469,6 +474,7 @@ export class PluginBootstrapper {
 		// 1. 同步设置卸载状态并立即执行所有视觉与 DOM 清理（确保在首个 await 之前执行完毕，界面立刻响应）
 		this.plugin.isUnloading = true;
 		this.services.getOptional('TypographyManager')?.destroy();
+		LoreCardRenderer.clearLoreBodyCache();
 
 		// 1.1 立即移除全局样式类
 		if (typeof activeDocument !== 'undefined' && activeDocument.body?.classList) {
@@ -577,24 +583,28 @@ export class PluginBootstrapper {
 				}
 			};
 
-			// 等待所有异步停止与持久化任务执行完毕（使用 Promise.allSettled 确保所有操作都被尝试，单项失败不阻断其他操作）
-			const tasks: Promise<unknown>[] = [stopObs()];
-			if (!isRollback) {
-				tasks.push(
-					flushHistory(),
-					flushSettings(),
-					saveStickyNotes(),
-					saveCache(),
-					flushChapterMerge()
-				);
-			}
-			await Promise.allSettled(tasks);
-
-			// 3. 在所有持久化任务完成后，统一调用 ServiceRegistry 异步逆序清理所有 Manager
 			try {
-				await this.services.destroyAll();
-			} catch (e) {
-				Logger.error('[PluginBootstrapper] ServiceRegistry 销毁失败:', e);
+				// 等待所有异步停止与持久化任务执行完毕（使用 Promise.allSettled 确保所有操作都被尝试，单项失败不阻断其他操作）
+				const tasks: Promise<unknown>[] = [stopObs()];
+				if (!isRollback) {
+					tasks.push(
+						flushHistory(),
+						flushSettings(),
+						saveStickyNotes(),
+						saveCache(),
+						flushChapterMerge()
+					);
+				}
+				await Promise.allSettled(tasks);
+
+				// 3. 在所有持久化任务完成后，统一调用 ServiceRegistry 异步逆序清理所有 Manager
+				try {
+					await this.services.destroyAll();
+				} catch (e) {
+					Logger.error('[PluginBootstrapper] ServiceRegistry 销毁失败:', e);
+				}
+			} finally {
+				Logger.release(this.plugin);
 			}
 		})();
 

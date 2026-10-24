@@ -29,9 +29,11 @@ export function matchesWorkbenchFilter(searchableText: string, tokens: readonly 
 }
 
 export function stripMarkdownFrontmatter(content: string): string {
-	const lines = content.split(/\r?\n/);
-	if ((lines[0] ?? '').replace(/^\uFEFF/, '').trim() !== '---') return content;
+	const firstNewlineIndex = content.search(/\r?\n/);
+	const firstLine = firstNewlineIndex === -1 ? content : content.slice(0, firstNewlineIndex);
+	if (firstLine.replace(/^\uFEFF/, '').trim() !== '---') return content;
 
+	const lines = content.split(/\r?\n/);
 	for (let i = 1; i < lines.length; i++) {
 		const line = lines[i].trim();
 		if (line === '---' || line === '...') {
@@ -91,17 +93,22 @@ export function extractLoreSections(content: string, fallbackHeading?: string): 
 export class WorkbenchFilterIndex {
 	private readonly chapterContentCache = new Map<string, CachedText>();
 	private readonly loreSectionCache = new Map<string, CachedLoreSections>();
+	private generation = 0;
+	private readonly pendingReads = new Map<string, object>();
 
 	constructor(private readonly app: App) {}
 
 	public invalidate(path: string): void {
 		this.chapterContentCache.delete(path);
 		this.loreSectionCache.delete(path);
+		this.pendingReads.delete(path);
 	}
 
 	public clear(): void {
+		this.generation++;
 		this.chapterContentCache.clear();
 		this.loreSectionCache.clear();
+		this.pendingReads.clear();
 	}
 
 	public async filterChapters(
@@ -109,21 +116,41 @@ export class WorkbenchFilterIndex {
 		query: string,
 		getSynopsis: (file: TFile) => unknown
 	): Promise<TFile[]> {
+		const expectedGeneration = this.generation;
 		const tokens = tokenizeWorkbenchFilter(query);
 		if (tokens.length === 0) return [...files];
 
 		const results: TFile[] = [];
 		for (let i = 0; i < files.length; i++) {
+			if (this.generation !== expectedGeneration) return [];
 			const file = files[i];
-			const body = await this.getChapterBody(file);
-			const searchableText = [
+			const synopsis = getSynopsis(file);
+			if (this.generation !== expectedGeneration) return [];
+
+			const metadataText = [
 				normalizeWorkbenchSearchText(file.basename),
-				normalizeWorkbenchSearchText(getSynopsis(file)),
-				body
+				normalizeWorkbenchSearchText(synopsis)
 			].join('\n');
 
-			if (matchesWorkbenchFilter(searchableText, tokens)) results.push(file);
-			if (i > 0 && i % 50 === 0) await this.yieldToMainThread();
+			if (tokens.every(token => metadataText.includes(token))) {
+				results.push(file);
+			} else {
+				const body = await this.getChapterBody(file, expectedGeneration);
+				if (this.generation !== expectedGeneration) return [];
+				const currentMetadata = [
+					normalizeWorkbenchSearchText(file.basename),
+					normalizeWorkbenchSearchText(getSynopsis(file))
+				].join('\n');
+				if (this.generation !== expectedGeneration) return [];
+				if (tokens.every(token => currentMetadata.includes(token) || body.includes(token))) {
+					results.push(file);
+				}
+			}
+
+			if (i > 0 && i % 50 === 0) {
+				await this.yieldToMainThread();
+				if (this.generation !== expectedGeneration) return [];
+			}
 		}
 
 		return results;
@@ -134,23 +161,40 @@ export class WorkbenchFilterIndex {
 		aliasesByHeading: ReadonlyMap<string, readonly string[]>,
 		query: string
 	): Promise<Set<string>> {
+		const expectedGeneration = this.generation;
 		const tokens = tokenizeWorkbenchFilter(query);
 		const uniqueEntries = this.getUniqueLoreEntries(entries);
 		if (tokens.length === 0) return new Set(uniqueEntries.map(entry => entry.heading));
 
 		const results = new Set<string>();
 		for (let i = 0; i < uniqueEntries.length; i++) {
+			if (this.generation !== expectedGeneration) return new Set();
 			const entry = uniqueEntries[i];
-			const sections = await this.getLoreSections(entry.file);
 			const aliases = aliasesByHeading.get(entry.heading) ?? [];
-			const searchableText = [
+			const metadataText = [
 				normalizeWorkbenchSearchText(entry.heading),
-				normalizeWorkbenchSearchText(aliases.join('\n')),
-				sections.get(entry.heading) ?? ''
+				normalizeWorkbenchSearchText(aliases.join('\n'))
 			].join('\n');
 
-			if (matchesWorkbenchFilter(searchableText, tokens)) results.add(entry.heading);
-			if (i > 0 && i % 50 === 0) await this.yieldToMainThread();
+			if (tokens.every(token => metadataText.includes(token))) {
+				results.add(entry.heading);
+			} else {
+				const sections = await this.getLoreSections(entry.file, expectedGeneration);
+				if (this.generation !== expectedGeneration) return new Set();
+				const body = sections.get(entry.heading) ?? '';
+				const currentMetadata = [
+					normalizeWorkbenchSearchText(entry.heading),
+					normalizeWorkbenchSearchText((aliasesByHeading.get(entry.heading) ?? []).join('\n'))
+				].join('\n');
+				if (tokens.every(token => currentMetadata.includes(token) || body.includes(token))) {
+					results.add(entry.heading);
+				}
+			}
+
+			if (i > 0 && i % 50 === 0) {
+				await this.yieldToMainThread();
+				if (this.generation !== expectedGeneration) return new Set();
+			}
 		}
 
 		return results;
@@ -166,35 +210,55 @@ export class WorkbenchFilterIndex {
 		});
 	}
 
-	private async getChapterBody(file: TFile): Promise<string> {
+	private async getChapterBody(file: TFile, expectedGeneration: number): Promise<string> {
 		const mtime = file.stat.mtime;
 		const cached = this.chapterContentCache.get(file.path);
 		if (cached?.mtime === mtime) return cached.text;
 
+		const path = file.path;
+		const readToken = {};
+		this.pendingReads.set(path, readToken);
+
 		try {
 			const content = await this.app.vault.cachedRead(file);
+			if (this.generation !== expectedGeneration) return '';
+			if (this.pendingReads.get(path) !== readToken) return '';
+			if (file.path !== path || file.stat.mtime !== mtime) return '';
+
 			const text = normalizeWorkbenchSearchText(stripMarkdownFrontmatter(content));
 			this.chapterContentCache.set(file.path, { mtime, text });
 			return text;
 		} catch (error) {
 			console.error(`[WorkbenchFilterIndex] Failed to read chapter: ${file.path}`, error);
 			return '';
+		} finally {
+			if (this.pendingReads.get(path) === readToken) this.pendingReads.delete(path);
 		}
 	}
 
-	private async getLoreSections(file: TFile): Promise<Map<string, string>> {
+	private async getLoreSections(file: TFile, expectedGeneration: number): Promise<Map<string, string>> {
 		const mtime = file.stat.mtime;
 		const cached = this.loreSectionCache.get(file.path);
 		if (cached?.mtime === mtime) return cached.sections;
 
+		const path = file.path;
+		const readToken = {};
+		this.pendingReads.set(path, readToken);
+
 		try {
 			const content = await this.app.vault.cachedRead(file);
+			if (this.generation !== expectedGeneration) return new Map();
+			if (this.pendingReads.get(path) !== readToken) return new Map();
+			if (file.path !== path || file.stat.mtime !== mtime) return new Map();
+
 			const sections = extractLoreSections(content, file.basename);
 			this.loreSectionCache.set(file.path, { mtime, sections });
 			return sections;
 		} catch (error) {
 			console.error(`[WorkbenchFilterIndex] Failed to read lore: ${file.path}`, error);
 			return new Map();
+		} finally {
+			if (this.pendingReads.get(path) === readToken) this.pendingReads.delete(path);
 		}
 	}
 

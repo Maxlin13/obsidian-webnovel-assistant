@@ -1,5 +1,5 @@
-import type { App} from 'obsidian';
-import { TFile, normalizePath } from 'obsidian';
+import type { App } from 'obsidian';
+import { TFile, normalizePath, Notice } from 'obsidian';
 import { t } from '../i18n';
 
 import type { WebNovelAssistantPlugin } from '../types/plugin';
@@ -12,27 +12,172 @@ import { ChapterSorter } from './ChapterSorter';
 
 
 
-export interface TimelineEntry {
-	time: string;
+export interface TimelineItem {
 	description: string;
 	chapter: string;
-	type: string;
+	origin?: string;
+	important?: boolean;
+	type?: string;
+}
+
+export interface TimelineEntry {
+	time: string;
+	type?: string;
+	description: string;
+	chapter: string;
 	rawBlock: string;
 	origin?: string;
 	important?: boolean;
-	items?: { description: string; chapter: string; origin?: string; important?: boolean }[];
+	lores?: string[];
+	items?: TimelineItem[];
+}
+
+export function timelineNodeKey(node: Pick<TimelineEntry, 'time' | 'type' | 'lores'>): string {
+	const lores = [...new Set((node.lores || []).map(lore => lore.trim()).filter(Boolean))].sort();
+	return JSON.stringify([node.time.trim(), node.type?.trim() || '', lores]);
+}
+
+export function filterTimelineEntries<T extends Pick<TimelineEntry, 'type' | 'lores'>>(
+	entries: readonly T[],
+	selectedTypes: readonly string[] | ReadonlySet<string> = [],
+	selectedLores: readonly string[] | ReadonlySet<string> = []
+): T[] {
+	const typeSet = selectedTypes instanceof Set
+		? selectedTypes
+		: new Set(selectedTypes);
+	const loreSet = selectedLores instanceof Set
+		? selectedLores
+		: new Set(selectedLores);
+
+	const hasTypeFilter = typeSet.size > 0;
+	const hasLoreFilter = loreSet.size > 0;
+
+	if (!hasTypeFilter && !hasLoreFilter) {
+		return [...entries];
+	}
+
+	return entries.filter(entry => {
+		if (hasTypeFilter) {
+			if (!entry.type || !typeSet.has(entry.type)) {
+				return false;
+			}
+		}
+		if (hasLoreFilter) {
+			const entryLores = entry.lores || [];
+			if (!entryLores.some(lore => loreSet.has(lore))) {
+				return false;
+			}
+		}
+		return true;
+	});
+}
+
+export function parseLoreComment(raw: string): string[] {
+	const trimmed = raw.trim();
+	if (!trimmed) return [];
+	if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+		try {
+			const parsed = JSON.parse(trimmed) as unknown;
+			if (Array.isArray(parsed)) {
+				return parsed.map(x => String(x).trim()).filter(Boolean);
+			}
+		} catch {
+			// Fallback to delimiter splitting
+		}
+	}
+	return trimmed.split(/[,，;；]/).map(s => s.trim()).filter(Boolean);
+}
+
+export function formatLoreComment(lores: string[]): string {
+	const clean = lores.map(l => l.trim()).filter(Boolean);
+	if (clean.length === 0) return '';
+	const needsJson = clean.some(l => l.includes(',') || l.includes('，') || l.includes(';') || l.includes('；'));
+	const serialized = needsJson ? JSON.stringify(clean) : clean.join(', ');
+	return `<!-- wn-lore: ${serialized} -->`;
+}
+
+export function parseTimelineChapterList(raw?: string | null): string[] {
+	if (!raw || typeof raw !== 'string') return [];
+	const trimmed = raw.trim();
+	if (!trimmed) return [];
+	if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+		try {
+			const parsed = JSON.parse(trimmed) as unknown;
+			if (Array.isArray(parsed) && parsed.every(item => typeof item === 'string')) {
+				return parsed.map(x => x.trim()).filter(Boolean);
+			}
+		} catch {
+			// Fallback to delimiter splitting
+		}
+	}
+	return trimmed.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+}
+
+export function serializeTimelineChapterList(chapters: string[]): string {
+	const clean = chapters.map(chapter => chapter.trim()).filter(Boolean);
+	if (clean.length === 0) return '';
+	const needsJson = clean.some(c =>
+		c.includes(',') ||
+		c.includes('，') ||
+		(c.startsWith('[') && c.endsWith(']'))
+	);
+	return needsJson ? JSON.stringify(clean) : clean.join(', ');
+}
+
+export function aggregateTimelineChapterLists(chapterLists: Array<string | undefined | null>): string {
+	const chapters: string[] = [];
+	for (const list of chapterLists) {
+		if (!list) continue;
+		chapters.push(...parseTimelineChapterList(list));
+	}
+	return serializeTimelineChapterList(chapters);
 }
 
 
 
+function deepCloneItem(item: TimelineItem): TimelineItem {
+	return {
+		description: item.description,
+		chapter: item.chapter,
+		origin: item.origin,
+		important: item.important,
+		type: item.type
+	};
+}
+
+function deepCloneEntry(entry: TimelineEntry): TimelineEntry {
+	return {
+		time: entry.time,
+		type: entry.type,
+		description: entry.description,
+		chapter: entry.chapter,
+		rawBlock: entry.rawBlock,
+		origin: entry.origin,
+		important: entry.important,
+		lores: entry.lores ? [...entry.lores] : undefined,
+		items: entry.items ? entry.items.map(deepCloneItem) : undefined
+	};
+}
+
+function deepFreezeEntry<T extends TimelineEntry | TimelineItem>(obj: T): Readonly<T> {
+	if (!obj || typeof obj !== 'object') return obj;
+	Object.freeze(obj);
+	if ('items' in obj && Array.isArray(obj.items)) {
+		obj.items?.forEach(it => {
+			if (it && typeof it === 'object') Object.freeze(it);
+		});
+		Object.freeze(obj.items);
+	}
+	if ('lores' in obj && Array.isArray(obj.lores)) {
+		Object.freeze(obj.lores);
+	}
+	return obj;
+}
+
 /**
-
  * 时间线管理服务
-
  * 负责时间线文件的读写、格式化、条目管理
-
  */
-
 export class TimelineManager {
 
 	private writer = new SerializedWriter();
@@ -85,7 +230,7 @@ export class TimelineManager {
 					void (async () => {
 						try {
 							const content = await this.app.vault.cachedRead(file);
-							const entries = this.parseEntries(content);
+							const entries = this.parseEntries(content, folderPath);
 							await this.reconcileFrontmatter(folderPath, entries, file);
 						} catch (err) {
 							console.error(`[TimelineManager] 自动对账失败 ${file.path}:`, err);
@@ -98,7 +243,7 @@ export class TimelineManager {
 			void (async () => {
 				try {
 					const content = await this.app.vault.cachedRead(file);
-					const entries = this.parseEntries(content);
+					const entries = this.parseEntries(content, folderPath);
 					await this.reconcileFrontmatter(folderPath, entries, file);
 				} catch (err) {
 					console.error(`[TimelineManager] 自动对账失败 ${file.path}:`, err);
@@ -169,111 +314,109 @@ export class TimelineManager {
 		const file = this.getTimelineFile(folder);
 		if (!file) return null;
 		const content = await this.app.vault.cachedRead(file);
-		return this.parseEntries(content);
+		if (!content || typeof content !== 'string') return [];
+		return this.parseEntries(content, folder);
 	}
 
+	private canonicalizeLoreList(lores: string[], folderPath?: string): string[] {
+		if (!lores || lores.length === 0) return [];
+		const bookPath = this.normalizeFolderPath(folderPath);
+		return lores.map(name => {
+			const entry = this.plugin?.characterManager?.getCharacterFile?.(bookPath, name);
+			return entry ? entry.heading : name;
+		});
+	}
 
-
-	parseEntries(content: string): TimelineEntry[] {
-
+	parseEntries(content: string, folderPath?: string): TimelineEntry[] {
+		if (!content || typeof content !== 'string') return [];
+		const bookFolder = folderPath !== undefined ? this.normalizeFolderPath(folderPath) : this.currentFolder;
 		const entries: TimelineEntry[] = [];
-
 		const blocks = content.split(/\n---\n/);
 
-
-
 		for (const block of blocks) {
-
 			const trimmed = block.trim();
-
 			if (!trimmed.startsWith('## ')) continue;
 
-
-
 			const lines = trimmed.split('\n');
-
 			const time = lines[0].replace(/^## /, '').trim();
 
-
-
-			const items: { description: string; chapter: string; origin?: string; important?: boolean }[] = [];
+			const items: TimelineItem[] = [];
+			const nodeLores: string[] = [];
+			const blockTypes: string[] = [];
+			let currentType: string = '';
+			let firstTypeLineIndex = -1;
+			let lastItemLineIndex = -1;
 
 			// 匹配类型行：优先当前语言，兼容中文旧格式
-				const typeMatch = trimmed.match(new RegExp(`\\*\\*(?:Type|类型|類型|${t('timeline.type-label')})\\*\\*：(.+)`));
-
-
+			const typeLabel = t('timeline.type-label');
+			const typeRegex = new RegExp(`^\\*\\*(?:Type|类型|類型|${escapeRegex(typeLabel)})\\*\\*[:：]\\s*(.*)$`);
 
 			let i = 1;
-
 			while (i < lines.length) {
-
 				const line = lines[i];
+				const trimmedLine = line.trim();
 
-				
-
-				// 跳过空行和类型行
-
-				if (!line.trim() || line.startsWith('**')) {
-
+				// 跳过空行
+				if (!trimmedLine) {
 					i++;
-
 					continue;
-
 				}
 
-				
+				// 检查独立的块级设定注释
+				const blockLoreMatch = trimmedLine.match(/^<!--\s*(?:wn-lore|lore):\s*([\s\S]+?)\s*-->$/);
+				if (blockLoreMatch) {
+					const rawLores = parseLoreComment(blockLoreMatch[1]);
+					nodeLores.push(...this.canonicalizeLoreList(rawLores, bookFolder));
+					i++;
+					continue;
+				}
+
+				// 检查类型行
+				const typeMatch = trimmedLine.match(typeRegex);
+				if (typeMatch) {
+					if (firstTypeLineIndex === -1) firstTypeLineIndex = i;
+					let typeVal = typeMatch[1].trim();
+					const lineLoreMatch = typeVal.match(/<!--\s*(?:wn-lore|lore):\s*([\s\S]+?)\s*-->/);
+					if (lineLoreMatch) {
+						const rawLores = parseLoreComment(lineLoreMatch[1]);
+						nodeLores.push(...this.canonicalizeLoreList(rawLores, bookFolder));
+						typeVal = typeVal.replace(/<!--\s*(?:wn-lore|lore):\s*[\s\S]+?\s*-->/g, '').trim();
+					}
+					currentType = typeVal;
+					if (typeVal && !blockTypes.includes(typeVal)) {
+						blockTypes.push(typeVal);
+					}
+					i++;
+					continue;
+				}
+
+				// 跳过其他 ** 标记行（提取可能附带在行后的设定注释）
+				if (line.startsWith('**')) {
+					const lineLoreMatch = line.match(/<!--\s*(?:wn-lore|lore):\s*([\s\S]+?)\s*-->/);
+					if (lineLoreMatch) {
+						const rawLores = parseLoreComment(lineLoreMatch[1]);
+						nodeLores.push(...this.canonicalizeLoreList(rawLores, bookFolder));
+					}
+					i++;
+					continue;
+				}
 
 				// 处理列表项
-
 				if (line.startsWith('- ')) {
+					lastItemLineIndex = i;
+					let desc = line.slice(2);
 
-					const itemText = line.slice(2);
-
-					
-
-					// 提取所有 [[章节]] 链接
-
-					const chapterMatches = itemText.matchAll(/\[\[(.+?)\]\]/g);
-
-					const chapters: string[] = [];
-
-					for (const match of chapterMatches) {
-
-						chapters.push(match[1]);
-
-					}
-
-					
-
-					// 移除所有链接后的文本作为描述的第一行
-
-					let desc = itemText.replace(/\[\[.+?\]\]/g, '').trim();
-
-					
-
-					// 收集后续的缩进行（多行描述）
-
+					// 先收集后续的缩进行，再统一剖离隐藏元数据。
+					// origin 等历史注释可能位于续行，不能只解析首行。
 					i++;
-
 					while (i < lines.length && lines[i].startsWith('  ') && !lines[i].startsWith('- ')) {
-
-						const continuationLine = lines[i].slice(2); // 移除缩进
-
+						lastItemLineIndex = i;
+						const continuationLine = lines[i].slice(2);
 						if (continuationLine.trim()) {
-
 							desc += '\n' + continuationLine;
-
 						}
-
 						i++;
-
 					}
-
-					
-
-					// 将多个章节用逗号连接
-
-					const chapter = chapters.join(', ');
 
 					// 提取隐藏的重要标记
 					let important = false;
@@ -282,47 +425,83 @@ export class TimelineManager {
 						desc = desc.replace(/<!--\s*wn-important\s*-->/g, '').trim();
 					}
 
-					// 提取隐藏的原文注释
-					let origin: string | undefined;
-					const originMatch = desc.match(/<!--\s*origin:\s*(.+?)\s*-->/);
-					if (originMatch) {
-						origin = originMatch[1];
-						// 剥离注释
-						desc = desc.replace(/<!--\s*origin:\s*(.+?)\s*-->/g, '').trim();
+					// 向下兼容：提取子事件行内的隐藏设定关联并聚合至节点级
+					const loreMatch = desc.match(/<!--\s*(?:wn-lore|lore):\s*([\s\S]+?)\s*-->/);
+					if (loreMatch) {
+						const rawLores = parseLoreComment(loreMatch[1]);
+						nodeLores.push(...this.canonicalizeLoreList(rawLores, bookFolder));
+						desc = desc.replace(/<!--\s*(?:wn-lore|lore):\s*[\s\S]+?\s*-->/g, '').trim();
 					}
 
-					items.push({ description: desc, chapter, origin, important });
+					// 提取隐藏的原文注释
+					let origin: string | undefined;
+					const originMatch = desc.match(/<!--\s*origin:\s*([\s\S]+?)\s*-->/);
+					if (originMatch) {
+						origin = originMatch[1];
+						desc = desc.replace(/<!--\s*origin:\s*[\s\S]+?\s*-->/g, '').trim();
+					}
 
+					// 提取所有 [[章节]] 链接
+					const chapterMatches = desc.matchAll(/\[\[(.+?)\]\]/g);
+					const chapters: string[] = [];
+					for (const match of chapterMatches) {
+						chapters.push(match[1]);
+					}
+
+					desc = desc
+						.replace(/\[\[.+?\]\]/g, '')
+						.split('\n')
+						.map(text => text.trimEnd())
+						.join('\n')
+						.trim();
+
+					const chapter = serializeTimelineChapterList(chapters);
+
+					items.push({
+						description: desc,
+						chapter,
+						origin,
+						important,
+						type: firstTypeLineIndex >= 0 ? currentType : undefined
+					});
 					continue;
-
 				}
-
-				
 
 				i++;
-
 			}
 
+			// 检查是否为旧格式（类型在列表项之后/底部，或者没有列表项）
+			const isBottomLegacyType = firstTypeLineIndex !== -1 && (lastItemLineIndex === -1 || firstTypeLineIndex > lastItemLineIndex);
+			const primaryType = blockTypes[0] || '';
 
+			if (isBottomLegacyType && primaryType) {
+				for (const it of items) {
+					if (!it.type) it.type = primaryType;
+				}
+			} else if (firstTypeLineIndex !== -1) {
+				for (const it of items) {
+					if (it.type === undefined) it.type = '';
+				}
+			}
 
 			// 如果没有找到列表项，尝试从旧格式解析（H2 后的描述行）
-
 			if (items.length === 0) {
-
 				const descLines: string[] = [];
-
 				let j = 1;
-
 				while (j < lines.length && !lines[j].startsWith('**') && !lines[j].startsWith('- ')) {
-
-					if (lines[j].trim()) descLines.push(lines[j].trim());
-
+					const l = lines[j].trim();
+					if (l) {
+						const blockLoreMatch = l.match(/^<!--\s*(?:wn-lore|lore):\s*([\s\S]+?)\s*-->$/);
+						if (blockLoreMatch) {
+							const rawLores = parseLoreComment(blockLoreMatch[1]);
+							nodeLores.push(...this.canonicalizeLoreList(rawLores, bookFolder));
+						} else {
+							descLines.push(l);
+						}
+					}
 					j++;
-
 				}
-
 				let description = descLines.join('\n');
-
 				if (description) {
 					let important = false;
 					if (/<!--\s*wn-important\s*-->/.test(description)) {
@@ -330,216 +509,145 @@ export class TimelineManager {
 						description = description.replace(/<!--\s*wn-important\s*-->/g, '').trim();
 					}
 
-					items.push({ description, chapter: '', important });
+					const loreMatch = description.match(/<!--\s*(?:wn-lore|lore):\s*([\s\S]+?)\s*-->/);
+					if (loreMatch) {
+						const rawLores = parseLoreComment(loreMatch[1]);
+						nodeLores.push(...this.canonicalizeLoreList(rawLores, bookFolder));
+						description = description.replace(/<!--\s*(?:wn-lore|lore):\s*[\s\S]+?\s*-->/g, '').trim();
+					}
 
+					let origin: string | undefined;
+					const originMatch = description.match(/<!--\s*origin:\s*([\s\S]+?)\s*-->/);
+					if (originMatch) {
+						origin = originMatch[1];
+						description = description.replace(/<!--\s*origin:\s*[\s\S]+?\s*-->/g, '').trim();
+					}
+
+					const chapterMatches = description.matchAll(/\[\[(.+?)\]\]/g);
+					const chapters: string[] = [];
+					for (const match of chapterMatches) {
+						chapters.push(match[1]);
+					}
+					if (chapters.length > 0) {
+						description = description.replace(/\[\[.+?\]\]/g, '').trim();
+					}
+
+					items.push({
+						description,
+						chapter: serializeTimelineChapterList(chapters),
+						origin,
+						important,
+						type: primaryType || undefined
+					});
 				}
-
 			}
 
-
-
-			const finalItems = items.length > 0 ? items : [{ description: '', chapter: '' }];
-
-
-
-			entries.push({
-
-				time,
-
-				description: finalItems.map(it => it.description).filter(Boolean).join('\n'),
-
-				chapter: finalItems.map(it => it.chapter).filter(Boolean).join(', '),
-
-				type: typeMatch ? typeMatch[1].trim() : '',
-
-				rawBlock: trimmed,
-
-				items: finalItems,
-
-			});
-
+			const finalItems = items.length > 0 ? items : [{ description: '', chapter: '', type: primaryType || undefined }];
+			const uniqueLores = [...new Set(nodeLores)];
+			// Older event-level files may contain several type sections in one block.
+			// Expose each section as its own node; subsequent writes use the node format.
+			const groups = new Map<string, TimelineItem[]>();
+			for (const item of finalItems) {
+				const type = item.type || '';
+				const { type: _legacyType, ...nodeItem } = item;
+				const group = groups.get(type) || [];
+				group.push(nodeItem);
+				groups.set(type, group);
+			}
+			for (const [type, groupItems] of groups) {
+				entries.push({
+					time,
+					type,
+					description: groupItems.map(it => it.description).filter(Boolean).join('\n'),
+					chapter: aggregateTimelineChapterLists(groupItems.map(it => it.chapter)),
+					rawBlock: trimmed,
+					items: groupItems,
+					lores: uniqueLores.length > 0 ? uniqueLores : undefined
+				});
+			}
 		}
 
-
-
 		return entries;
-
 	}
 
-
-
 	formatEntry(entry: TimelineEntry): string {
-
 		const lines: string[] = [];
-
 		lines.push(`## ${entry.time}`);
-
 		lines.push('');
+		if (entry.type) {
+			lines.push(`**${getTimelineLabel('type')}**：${entry.type}`);
+			lines.push('');
+		}
 
+		const items = entry.items && entry.items.length > 0
+			? entry.items
+			: [{
+				description: entry.description,
+				chapter: entry.chapter,
+				origin: entry.origin,
+				important: entry.important
+			}];
 
-
-		const items = entry.items;
-
-		if (items && items.length > 0) {
-
-			for (const it of items) {
-
-				// 处理多行描述：将每一行作为单独的列表项
-
-				const descriptions = it.description ? it.description.split('\n').filter(line => line.trim()) : [];
-
-				
-
-				if (descriptions.length > 0) {
-
-					// 第一行包含章节链接
-
-					const firstLineParts: string[] = [descriptions[0]];
-
-					
-
-					// 支持多章节：将逗号分隔的章节转换为多个 [[链接]]
-
-					if (it.chapter) {
-
-						const chapters = it.chapter.split(/[,，]/).map(c => c.trim()).filter(Boolean);
-
-						const chapterLinks = chapters.map(c => `[[${c}]]`).join(' ');
-
-						if (chapterLinks) firstLineParts.push(chapterLinks);
-
-					}
-
-					
-
-					if (it.important) {
-						firstLineParts.push('<!-- wn-important -->');
-					}
-
-					if (it.origin) {
-						firstLineParts.push(`<!-- origin: ${it.origin} -->`);
-					}
-
-					lines.push(`- ${firstLineParts.join(' ')}`);
-
-					// 后续行作为缩进的列表项（Markdown 多行列表项格式）
-
-					for (let i = 1; i < descriptions.length; i++) {
-
-						lines.push(`  ${descriptions[i]}`);
-
-					}
-
-				} else if (it.chapter) {
-
-					// 只有章节链接，没有描述
-
-					const chapters = it.chapter.split(/[,，]/).map(c => c.trim()).filter(Boolean);
-
-					const chapterLinks = chapters.map(c => `[[${c}]]`).join(' ');
-
-					const parts: string[] = [];
-					if (chapterLinks) parts.push(chapterLinks);
-					if (it.important) parts.push('<!-- wn-important -->');
-
-					if (parts.length > 0) lines.push(`- ${parts.join(' ')}`);
-
-				}
-
-			}
-
-		} else {
-
-			// 处理多行描述
-
-			const descriptions = entry.description ? entry.description.split('\n').filter(line => line.trim()) : [];
-
-			
-
+		for (const it of items) {
+			const descriptions = it.description ? it.description.split('\n').filter(line => line.trim()) : [];
 			if (descriptions.length > 0) {
-
 				const firstLineParts: string[] = [descriptions[0]];
-
-				
-
-				// 支持多章节
-
-				if (entry.chapter) {
-					const chapters = entry.chapter.split(/[,，]/).map(c => c.trim()).filter(Boolean);
+				if (it.chapter) {
+					const chapters = parseTimelineChapterList(it.chapter);
 					const chapterLinks = chapters.map(c => `[[${c}]]`).join(' ');
 					if (chapterLinks) firstLineParts.push(chapterLinks);
 				}
-
-				if (entry.important) {
+				if (it.important) {
 					firstLineParts.push('<!-- wn-important -->');
 				}
-
-				if (entry.origin) {
-					firstLineParts.push(`<!-- origin: ${entry.origin.replace(/\n/g, ' ')} -->`);
+				if (it.origin) {
+					firstLineParts.push(`<!-- origin: ${it.origin.replace(/\n/g, ' ')} -->`);
 				}
-				
 				lines.push(`- ${firstLineParts.join(' ')}`);
 
-				
-
-				// 后续行作为缩进的列表项
-
 				for (let i = 1; i < descriptions.length; i++) {
-
 					lines.push(`  ${descriptions[i]}`);
-
 				}
-
-			} else if (entry.chapter) {
-
-				// 只有章节链接
-
-				const chapters = entry.chapter.split(/[,，]/).map(c => c.trim()).filter(Boolean);
-
+			} else if (it.chapter || it.origin || it.important) {
+				const chapters = it.chapter ? parseTimelineChapterList(it.chapter) : [];
 				const chapterLinks = chapters.map(c => `[[${c}]]`).join(' ');
-
 				const parts: string[] = [];
 				if (chapterLinks) parts.push(chapterLinks);
-				if (entry.important) parts.push('<!-- wn-important -->');
-
+				if (it.important) parts.push('<!-- wn-important -->');
+				if (it.origin) parts.push(`<!-- origin: ${it.origin.replace(/\n/g, ' ')} -->`);
 				if (parts.length > 0) lines.push(`- ${parts.join(' ')}`);
-
 			}
-
 		}
 
-
-
-		if (entry.type) {
-
-			lines.push('');
-
-			lines.push(`**${getTimelineLabel('type')}**：${entry.type}`);
-
+		if (entry.lores && entry.lores.length > 0) {
+			const comment = formatLoreComment(entry.lores);
+			if (comment) {
+				lines.push('');
+				lines.push(comment);
+			}
 		}
 
 		lines.push('');
-
 		lines.push('---');
-
 		lines.push('');
-
 		lines.push('');
 
 		return lines.join('\n');
-
 	}
 
-	private resolveChapterFile(
-		rawLink: string,
-		folderPath: string,
-		timelineFilePath: string,
-		eligibleChapters: TFile[]
-	): TFile | null {
-		return ChapterSorter.resolveChapterFile(this.app, this.plugin, folderPath, rawLink, {
-			eligibleChapters,
-			sourcePath: timelineFilePath
-		});
+	findEntryHeadingOffset(content: string, entryIndex: number, folderPath?: string): number | undefined {
+		const headings = [...content.matchAll(/^## .+$/gm)];
+		let index = 0;
+		for (let i = 0; i < headings.length; i++) {
+			const start = headings[i].index;
+			const nextHeading = headings[i + 1]?.index ?? content.length;
+			const separator = content.indexOf('\n---\n', start);
+			const end = separator >= 0 && separator < nextHeading ? separator + '\n---\n'.length : nextHeading;
+			const count = this.parseEntries(content.slice(start, end), folderPath).length;
+			if (entryIndex < index + count) return start;
+			index += count;
+		}
+		return undefined;
 	}
 
 	buildChapterToNodesMap(
@@ -552,6 +660,10 @@ export class TimelineManager {
 		const tlPath = tlFile ? tlFile.path : this.getTimelineFilePath(folder);
 
 		const eligibleChapters = ChapterSorter.getAllChapters(this.app, this.plugin, folder);
+		const referenceIndex = ChapterSorter.createReferenceIndex(this.app, this.plugin, folder, {
+			eligibleChapters,
+			sourcePath: tlPath
+		});
 		const chapterPathToNodes = new Map<string, string[]>();
 
 		for (const entry of entries) {
@@ -562,17 +674,17 @@ export class TimelineManager {
 			if (entry.items && entry.items.length > 0) {
 				for (const item of entry.items) {
 					if (item.chapter) {
-						const links = item.chapter.split(/[,，]/).map(c => c.trim()).filter(Boolean);
+						const links = parseTimelineChapterList(item.chapter);
 						rawLinks.push(...links);
 					}
 				}
 			} else if (entry.chapter) {
-				const links = entry.chapter.split(/[,，]/).map(c => c.trim()).filter(Boolean);
+				const links = parseTimelineChapterList(entry.chapter);
 				rawLinks.push(...links);
 			}
 
 			for (const rawLink of rawLinks) {
-				const targetFile = this.resolveChapterFile(rawLink, folder, tlPath, eligibleChapters);
+				const targetFile = referenceIndex.resolve(rawLink);
 				if (targetFile) {
 					const list = chapterPathToNodes.get(targetFile.path) || [];
 					if (!list.includes(nodeTime)) {
@@ -646,207 +758,496 @@ export class TimelineManager {
 	}
 
 	async appendEntry(entry: TimelineEntry, folderPath?: string): Promise<string> {
-			const folder = this.normalizeFolderPath(folderPath);
-			return this.writer.enqueue(async () => {
+		const folder = this.normalizeFolderPath(folderPath);
+		const canonicalEntry = { ...entry, lores: this.canonicalizeLoreList(entry.lores || [], folder) };
+		const frozenCanonicalEntry = deepFreezeEntry(deepCloneEntry(canonicalEntry));
+
+		return this.writer.enqueue(async () => {
 			let file = this.getTimelineFile(folder);
 			if (!file) file = await this.createTimelineFile(folder);
 
 			let finalContent = '';
 			await this.app.vault.process(file, (existing) => {
-				const headerPattern = new RegExp(
-					`(## ${escapeRegex(entry.time)}\\n)([\\s\\S]*?)(\\n---\\n|\\n*$)`,
-					'm'
-				);
-				const match = headerPattern.exec(existing);
+				const headings = [...existing.matchAll(/^## (.+)$/gm)];
+				let lastSameTimeEnd = -1;
+				for (let i = 0; i < headings.length; i++) {
+					const heading = headings[i];
+					if (heading[1].trim() !== frozenCanonicalEntry.time) continue;
+					const start = heading.index;
+					const nextHeading = headings[i + 1]?.index ?? existing.length;
+					const separator = existing.indexOf('\n---\n', start);
+					const end = separator >= 0 && separator < nextHeading ? separator + '\n---\n'.length : nextHeading;
+					lastSameTimeEnd = end;
+					const matchingEntries = this.parseEntries(existing.slice(start, end), folder);
+					const match = matchingEntries.find(candidate => timelineNodeKey(candidate) === timelineNodeKey(frozenCanonicalEntry));
+					if (!match) continue;
 
-				let newContent: string;
-				if (match) {
-					const fullMatch = match[0];
-					const header = match[1];
-					const body = match[2];
-					const separator = match[3];
-
-					const descriptions = entry.description ? entry.description.split('\n').filter(line => line.trim()) : [];
-					const newItemLines: string[] = [];
-
-					if (descriptions.length > 0) {
-						const firstLineParts: string[] = [descriptions[0]];
-						if (entry.chapter) {
-							const chapters = entry.chapter.split(/[,，]/).map(c => c.trim()).filter(Boolean);
-							const chapterLinks = chapters.map(c => `[[${c}]]`).join(' ');
-							if (chapterLinks) firstLineParts.push(chapterLinks);
-						}
-						if (entry.origin) {
-							firstLineParts.push(`<!-- origin: ${entry.origin.replace(/\n/g, ' ')} -->`);
-						}
-						newItemLines.push(`- ${firstLineParts.join(' ')}`);
-
-						for (let i = 1; i < descriptions.length; i++) {
-							newItemLines.push(`  ${descriptions[i]}`);
-						}
-					} else if (entry.chapter) {
-						const chapters = entry.chapter.split(/[,，]/).map(c => c.trim()).filter(Boolean);
-						const chapterLinks = chapters.map(c => `[[${c}]]`).join(' ');
-						if (chapterLinks) newItemLines.push(`- ${chapterLinks}`);
-					}
-
-					let boldIndex = body.indexOf(`\n**${getTimelineLabel('type')}**`);
-					if (boldIndex === -1) boldIndex = body.indexOf('\n**类型**');
-					if (boldIndex === -1) boldIndex = body.indexOf('\n**類型**');
-					if (boldIndex === -1) boldIndex = body.indexOf('\n**Type**');
-
-					let newBody: string;
-					if (newItemLines.length > 0) {
-						const newItemText = newItemLines.join('\n');
-						if (boldIndex !== -1) {
-							newBody = body.slice(0, boldIndex) + '\n' + newItemText + body.slice(boldIndex);
-						} else {
-							newBody = body.trimEnd() + '\n' + newItemText + '\n';
-						}
-					} else {
-						newBody = body;
-					}
-
-					newContent = existing.replace(fullMatch, header + newBody + separator);
-				} else {
-					const sep = existing.endsWith('\n') || existing === '' ? '' : '\n';
-					newContent = existing + sep + this.formatEntry(entry);
+					const existingItems = (match.items || []).filter(it => it.description || it.chapter || it.origin || it.important);
+					const incomingItems = frozenCanonicalEntry.items?.length
+						? frozenCanonicalEntry.items.map(deepCloneItem)
+						: [{ description: frozenCanonicalEntry.description, chapter: frozenCanonicalEntry.chapter, origin: frozenCanonicalEntry.origin, important: frozenCanonicalEntry.important }];
+					match.items = [...existingItems, ...incomingItems];
+					finalContent = existing.slice(0, start) + matchingEntries.map(candidate => this.formatEntry(candidate)).join('') + existing.slice(end);
+					return finalContent;
 				}
-
-				finalContent = newContent;
-				return newContent;
+				const insertion = lastSameTimeEnd >= 0 ? lastSameTimeEnd : existing.length;
+				const prefix = existing.slice(0, insertion);
+				const separator = prefix && !prefix.endsWith('\n') ? '\n' : '';
+				finalContent = prefix + separator + this.formatEntry(deepCloneEntry(frozenCanonicalEntry)) + existing.slice(insertion);
+				return finalContent;
 			});
-			const entries = this.parseEntries(finalContent);
+			const entries = this.parseEntries(finalContent, folder);
 			await this.reconcileFrontmatter(folder, entries, file);
 			return finalContent;
-			});
+		});
+	}
+
+	private normalizeForSnapshot(entry: TimelineEntry): TimelineEntry {
+		const lores = entry.lores && entry.lores.length > 0
+			? [...new Set(entry.lores.map(l => l.trim()).filter(Boolean))].sort()
+			: undefined;
+
+		const items = entry.items && entry.items.length > 0
+			? entry.items.map(it => ({
+				description: (it.description || '').trim(),
+				chapter: serializeTimelineChapterList(parseTimelineChapterList(it.chapter)),
+				origin: it.origin?.trim() || undefined,
+				important: !!it.important,
+				type: it.type?.trim() || undefined
+			}))
+			: [{
+				description: (entry.description || '').trim(),
+				chapter: serializeTimelineChapterList(parseTimelineChapterList(entry.chapter)),
+				origin: entry.origin?.trim() || undefined,
+				important: !!entry.important
+			}];
+
+		return {
+			time: (entry.time || '').trim(),
+			type: (entry.type || '').trim() || undefined,
+			description: (entry.description || '').trim(),
+			chapter: serializeTimelineChapterList(parseTimelineChapterList(entry.chapter)),
+			rawBlock: '',
+			origin: entry.origin?.trim() || undefined,
+			important: !!entry.important,
+			lores,
+			items
+		};
+	}
+
+	private matchesEntry(candidate: TimelineEntry, expected: TimelineEntry): boolean {
+		return this.formatEntry(this.normalizeForSnapshot(candidate)).trim() ===
+			this.formatEntry(this.normalizeForSnapshot(expected)).trim();
+	}
+
+	private resolveTargetIndex(
+		entries: TimelineEntry[],
+		index: number,
+		expectedEntry?: TimelineEntry
+	): number {
+		if (expectedEntry) {
+			if (Number.isInteger(index) && index >= 0 && index < entries.length && this.matchesEntry(entries[index], expectedEntry)) {
+				return index;
+			}
+			const matchingIndices: number[] = [];
+			for (let i = 0; i < entries.length; i++) {
+				if (this.matchesEntry(entries[i], expectedEntry)) {
+					matchingIndices.push(i);
+				}
+			}
+
+			if (matchingIndices.length === 1) {
+				return matchingIndices[0];
+			}
+
+			return -1;
 		}
 
-
-	async updateEntry(index: number, updated: TimelineEntry, folderPath?: string): Promise<string> {
-			const folder = this.normalizeFolderPath(folderPath);
-			return this.writer.enqueue(async () => {
-			const file = this.getTimelineFile(folder);
-
-			if (!file) return '';
-
-			const entries = await this.loadEntries(folder);
-
-			if (!entries) return '';
-
-			entries[index] = updated;
-
-			const finalContent = await this.writeAllEntries(file, entries);
-			await this.reconcileFrontmatter(folder, entries, file);
-			return finalContent;
-			});
+		if (!Number.isInteger(index) || index < 0 || index >= entries.length) {
+			return -1;
 		}
+		return index;
+	}
 
-
-	async deleteEntry(index: number, folderPath?: string): Promise<string> {
-			const folder = this.normalizeFolderPath(folderPath);
-			return this.writer.enqueue(async () => {
-			const file = this.getTimelineFile(folder);
-
-			if (!file) return '';
-
-			const entries = await this.loadEntries(folder);
-
-			if (!entries) return '';
-
-			entries.splice(index, 1);
-
-			const finalContent = await this.writeAllEntries(file, entries);
-			await this.reconcileFrontmatter(folder, entries, file);
-			return finalContent;
-			});
-		}
-
-
-	async moveEntry(fromIndex: number, toIndex: number, folderPath?: string): Promise<string> {
-			const folder = this.normalizeFolderPath(folderPath);
-			return this.writer.enqueue(async () => {
-			const file = this.getTimelineFile(folder);
-
-			if (!file) return '';
-
-			const entries = await this.loadEntries(folder);
-
-			if (!entries) return '';
-
-			const [moved] = entries.splice(fromIndex, 1);
-
-			entries.splice(toIndex, 0, moved);
-
-			const finalContent = await this.writeAllEntries(file, entries);
-			await this.reconcileFrontmatter(folder, entries, file);
-			return finalContent;
-			});
-		}
-
-	async moveEventItem(sourceTime: string, sourceItemIndex: number, targetTime: string, targetItemIndex?: number, folderPath?: string): Promise<string> {
+	async updateEntry(index: number, updated: TimelineEntry, folderPath?: string, expectedEntry?: TimelineEntry): Promise<string> {
 		const folder = this.normalizeFolderPath(folderPath);
+		const canonicalUpdated = { ...updated, lores: this.canonicalizeLoreList(updated.lores || [], folder) };
+		const frozenUpdated = deepFreezeEntry(deepCloneEntry(canonicalUpdated));
+		const frozenExpected = expectedEntry ? deepFreezeEntry(deepCloneEntry(expectedEntry)) : undefined;
+
 		return this.writer.enqueue(async () => {
 			const file = this.getTimelineFile(folder);
 			if (!file) return '';
 
-			const entries = await this.loadEntries(folder);
-			if (!entries) return '';
+			let finalContent = '';
+			let writeSuccess = false;
 
-			const sourceEntry = entries.find(e => e.time === sourceTime);
-			const targetEntry = entries.find(e => e.time === targetTime);
-			if (!sourceEntry || !targetEntry) return '';
-			if (!sourceEntry.items || sourceItemIndex < 0 || sourceItemIndex >= sourceEntry.items.length) return '';
+			await this.app.vault.process(file, (existing) => {
+				const latestEntries = this.parseEntries(existing, folder);
+				const targetIndex = this.resolveTargetIndex(latestEntries, index, frozenExpected);
 
-			const [movedItem] = sourceEntry.items.splice(sourceItemIndex, 1);
-			sourceEntry.chapter = sourceEntry.items.map(it => it.chapter).filter(Boolean).join(', ');
-			
-			if (sourceEntry.items.length === 0) {
-				entries.splice(entries.indexOf(sourceEntry), 1);
+				if (targetIndex === -1) {
+					if (frozenExpected) {
+						new Notice(t('timeline.conflict-notice'));
+						throw new Error(t('timeline.conflict-notice'));
+					}
+					finalContent = existing;
+					return existing;
+				}
+
+				const clonedPayload = deepCloneEntry(frozenUpdated);
+				latestEntries[targetIndex] = clonedPayload;
+				const mergeIndex = latestEntries.findIndex((candidate, candidateIndex) =>
+					candidateIndex !== targetIndex && timelineNodeKey(candidate) === timelineNodeKey(clonedPayload)
+				);
+				if (mergeIndex >= 0) {
+					const target = latestEntries[mergeIndex];
+					const targetItems = (target.items || []).filter(item => item.description || item.chapter || item.origin || item.important);
+					const updatedItems = (clonedPayload.items || []).filter(item => item.description || item.chapter || item.origin || item.important);
+					target.items = [...targetItems, ...updatedItems];
+					latestEntries.splice(targetIndex, 1);
+				}
+
+				let content = '';
+				for (const entry of latestEntries) {
+					content += this.formatEntry(entry);
+				}
+				finalContent = content;
+				writeSuccess = true;
+				return content;
+			});
+
+			if (writeSuccess) {
+				const resultingEntries = this.parseEntries(finalContent, folder);
+				await this.reconcileFrontmatter(folder, resultingEntries, file);
 			}
+			return finalContent;
+		});
+	}
 
-			if (!targetEntry.items) targetEntry.items = [];
-			let insertIndex = (targetItemIndex !== undefined && targetItemIndex >= 0) ? targetItemIndex : targetEntry.items.length;
-			if (sourceEntry === targetEntry && sourceItemIndex < insertIndex) {
-				insertIndex--;
+	async deleteEntry(index: number, folderPath?: string, expectedEntry?: TimelineEntry): Promise<string> {
+		const folder = this.normalizeFolderPath(folderPath);
+		const frozenExpected = expectedEntry ? deepFreezeEntry(deepCloneEntry(expectedEntry)) : undefined;
+
+		return this.writer.enqueue(async () => {
+			const file = this.getTimelineFile(folder);
+			if (!file) return '';
+
+			let finalContent = '';
+			let writeSuccess = false;
+
+			await this.app.vault.process(file, (existing) => {
+				const latestEntries = this.parseEntries(existing, folder);
+				const targetIndex = this.resolveTargetIndex(latestEntries, index, frozenExpected);
+
+				if (targetIndex === -1) {
+					if (frozenExpected) {
+						new Notice(t('timeline.conflict-notice'));
+						throw new Error(t('timeline.conflict-notice'));
+					}
+					finalContent = existing;
+					return existing;
+				}
+
+				latestEntries.splice(targetIndex, 1);
+
+				let content = '';
+				for (const entry of latestEntries) {
+					content += this.formatEntry(entry);
+				}
+				finalContent = content;
+				writeSuccess = true;
+				return content;
+			});
+
+			if (writeSuccess) {
+				const resultingEntries = this.parseEntries(finalContent, folder);
+				await this.reconcileFrontmatter(folder, resultingEntries, file);
 			}
-			targetEntry.items.splice(insertIndex, 0, movedItem);
-			targetEntry.chapter = targetEntry.items.map(it => it.chapter).filter(Boolean).join(', ');
+			return finalContent;
+		});
+	}
 
-			const finalContent = await this.writeAllEntries(file, entries);
-			await this.reconcileFrontmatter(folder, entries, file);
+	async moveEntry(
+		fromIndex: number,
+		toIndex: number,
+		folderPath?: string,
+		expectedEntry?: TimelineEntry,
+		expectedTargetEntry?: TimelineEntry
+	): Promise<string> {
+		const folder = this.normalizeFolderPath(folderPath);
+		const frozenExpectedFrom = expectedEntry ? deepFreezeEntry(deepCloneEntry(expectedEntry)) : undefined;
+		const frozenExpectedTo = expectedTargetEntry ? deepFreezeEntry(deepCloneEntry(expectedTargetEntry)) : undefined;
+
+		return this.writer.enqueue(async () => {
+			const file = this.getTimelineFile(folder);
+			if (!file) return '';
+
+			let finalContent = '';
+			let writeSuccess = false;
+
+			await this.app.vault.process(file, (existing) => {
+				const latestEntries = this.parseEntries(existing, folder);
+				const actualFromIndex = this.resolveTargetIndex(latestEntries, fromIndex, frozenExpectedFrom);
+				if (actualFromIndex === -1) {
+					if (frozenExpectedFrom) {
+						new Notice(t('timeline.conflict-notice'));
+						throw new Error(t('timeline.conflict-notice'));
+					}
+					finalContent = existing;
+					return existing;
+				}
+
+				let actualToIndex = -1;
+				if (frozenExpectedTo) {
+					actualToIndex = this.resolveTargetIndex(latestEntries, toIndex, frozenExpectedTo);
+					if (actualToIndex === -1) {
+						new Notice(t('timeline.conflict-notice'));
+						throw new Error(t('timeline.conflict-notice'));
+					}
+				} else {
+					if (!Number.isInteger(toIndex) || toIndex < 0 || toIndex >= latestEntries.length) {
+						finalContent = existing;
+						return existing;
+					}
+					actualToIndex = toIndex;
+				}
+
+				if (actualFromIndex === actualToIndex) {
+					finalContent = existing;
+					return existing;
+				}
+
+				const [moved] = latestEntries.splice(actualFromIndex, 1);
+				latestEntries.splice(actualToIndex, 0, moved);
+
+				let content = '';
+				for (const entry of latestEntries) {
+					content += this.formatEntry(entry);
+				}
+				finalContent = content;
+				writeSuccess = true;
+				return content;
+			});
+
+			if (writeSuccess) {
+				const resultingEntries = this.parseEntries(finalContent, folder);
+				await this.reconcileFrontmatter(folder, resultingEntries, file);
+			}
+			return finalContent;
+		});
+	}
+
+	async moveEventItem(
+		sourceNode: number | string,
+		sourceItemIndex: number,
+		targetNode: number | string,
+		targetItemIndex?: number,
+		folderPath?: string,
+		expectedItem?: TimelineItem,
+		expectedSourceEntry?: TimelineEntry,
+		expectedTargetEntry?: TimelineEntry
+	): Promise<string> {
+		const folder = this.normalizeFolderPath(folderPath);
+		const frozenExpectedItem = expectedItem ? deepFreezeEntry(deepCloneItem(expectedItem)) : undefined;
+		const frozenSourceEntry = expectedSourceEntry ? deepFreezeEntry(deepCloneEntry(expectedSourceEntry)) : undefined;
+		const frozenTargetEntry = expectedTargetEntry ? deepFreezeEntry(deepCloneEntry(expectedTargetEntry)) : undefined;
+
+		return this.writer.enqueue(async () => {
+			const file = this.getTimelineFile(folder);
+			if (!file) return '';
+
+			let finalContent = '';
+			let writeSuccess = false;
+
+			await this.app.vault.process(file, (existing) => {
+				const latestEntries = this.parseEntries(existing, folder);
+
+				let sourceIndex = -1;
+				if (typeof sourceNode === 'number') {
+					sourceIndex = this.resolveTargetIndex(latestEntries, sourceNode, frozenSourceEntry);
+				} else if (typeof sourceNode === 'string') {
+					if (frozenSourceEntry) {
+						const matches: number[] = [];
+						for (let i = 0; i < latestEntries.length; i++) {
+							if (this.matchesEntry(latestEntries[i], frozenSourceEntry)) {
+								matches.push(i);
+							}
+						}
+						if (matches.length === 1) sourceIndex = matches[0];
+					} else {
+						const matches = latestEntries
+							.map((e, idx) => e.time === sourceNode ? idx : -1)
+							.filter(idx => idx >= 0);
+						if (matches.length === 1) sourceIndex = matches[0];
+					}
+				}
+
+				if (sourceIndex === -1) {
+					if (frozenSourceEntry || frozenExpectedItem) {
+						new Notice(t('timeline.conflict-notice'));
+						throw new Error(t('timeline.conflict-notice'));
+					}
+					finalContent = existing;
+					return existing;
+				}
+				const sourceEntry = latestEntries[sourceIndex];
+
+				let targetIndex = -1;
+				if (typeof targetNode === 'number') {
+					targetIndex = this.resolveTargetIndex(latestEntries, targetNode, frozenTargetEntry);
+				} else if (typeof targetNode === 'string') {
+					if (frozenTargetEntry) {
+						const matches: number[] = [];
+						for (let i = 0; i < latestEntries.length; i++) {
+							if (this.matchesEntry(latestEntries[i], frozenTargetEntry)) {
+								matches.push(i);
+							}
+						}
+						if (matches.length === 1) targetIndex = matches[0];
+					} else {
+						const matches = latestEntries
+							.map((e, idx) => e.time === targetNode ? idx : -1)
+							.filter(idx => idx >= 0);
+						if (matches.length === 1) targetIndex = matches[0];
+					}
+				}
+
+				if (targetIndex === -1) {
+					if (frozenTargetEntry || frozenExpectedItem) {
+						new Notice(t('timeline.conflict-notice'));
+						throw new Error(t('timeline.conflict-notice'));
+					}
+					finalContent = existing;
+					return existing;
+				}
+				const targetEntry = latestEntries[targetIndex];
+
+				if (!sourceEntry.items || sourceEntry.items.length === 0) {
+					finalContent = existing;
+					return existing;
+				}
+
+				let actualSourceItemIndex = -1;
+				if (frozenExpectedItem) {
+					const itemMatches: number[] = [];
+					for (let i = 0; i < sourceEntry.items.length; i++) {
+						const it = sourceEntry.items[i];
+						if (
+							it.description === frozenExpectedItem.description &&
+							(it.chapter || '') === (frozenExpectedItem.chapter || '') &&
+							it.origin === frozenExpectedItem.origin &&
+							!!it.important === !!frozenExpectedItem.important
+						) {
+							itemMatches.push(i);
+						}
+					}
+					if (Number.isInteger(sourceItemIndex) && sourceItemIndex >= 0 && itemMatches.includes(sourceItemIndex)) {
+						actualSourceItemIndex = sourceItemIndex;
+					} else if (itemMatches.length === 1) {
+						actualSourceItemIndex = itemMatches[0];
+					} else {
+						new Notice(t('timeline.conflict-notice'));
+						throw new Error(t('timeline.conflict-notice'));
+					}
+				} else {
+					if (!Number.isInteger(sourceItemIndex) || sourceItemIndex < 0 || sourceItemIndex >= sourceEntry.items.length) {
+						finalContent = existing;
+						return existing;
+					}
+					actualSourceItemIndex = sourceItemIndex;
+				}
+
+				let insertIndex = targetEntry.items ? targetEntry.items.length : 0;
+				if (targetItemIndex !== undefined) {
+					if (!Number.isInteger(targetItemIndex) || targetItemIndex < 0) {
+						finalContent = existing;
+						return existing;
+					}
+					insertIndex = targetItemIndex;
+				}
+
+				if (sourceEntry === targetEntry) {
+					let adjustedInsert = insertIndex;
+					if (actualSourceItemIndex < adjustedInsert) adjustedInsert--;
+					if (actualSourceItemIndex === adjustedInsert) {
+						let content = '';
+						for (const entry of latestEntries) {
+							content += this.formatEntry(entry);
+						}
+						finalContent = content;
+						writeSuccess = true;
+						return content;
+					}
+				}
+
+				const [movedItem] = sourceEntry.items.splice(actualSourceItemIndex, 1);
+				sourceEntry.chapter = aggregateTimelineChapterLists(sourceEntry.items.map(it => it.chapter));
+
+				// Do not remove sourceEntry when source===target and it temporarily has zero items
+				if (sourceEntry !== targetEntry && sourceEntry.items.length === 0) {
+					latestEntries.splice(latestEntries.indexOf(sourceEntry), 1);
+				}
+
+				if (!targetEntry.items) targetEntry.items = [];
+				if (sourceEntry === targetEntry && actualSourceItemIndex < insertIndex) {
+					insertIndex--;
+				}
+				if (insertIndex > targetEntry.items.length) {
+					insertIndex = targetEntry.items.length;
+				}
+				targetEntry.items.splice(insertIndex, 0, movedItem);
+				targetEntry.chapter = aggregateTimelineChapterLists(targetEntry.items.map(it => it.chapter));
+
+				let content = '';
+				for (const entry of latestEntries) {
+					content += this.formatEntry(entry);
+				}
+				finalContent = content;
+				writeSuccess = true;
+				return content;
+			});
+
+			if (writeSuccess) {
+				const resultingEntries = this.parseEntries(finalContent, folder);
+				await this.reconcileFrontmatter(folder, resultingEntries, file);
+			}
 			return finalContent;
 		});
 	}
 
 	async syncChapterToEventItem(
 		chapterTarget: string | TFile,
-		targetEvents: { time: string, itemIndex?: number }[],
+		targetEvents: { time?: string, entryIndex?: number, itemIndex?: number, expectedEntry?: TimelineEntry }[],
 		folderPath?: string
 	): Promise<string> {
 		const folder = this.normalizeFolderPath(folderPath);
+		const frozenTargetEvents = targetEvents.map(target => ({
+			...target,
+			expectedEntry: target.expectedEntry ? deepFreezeEntry(deepCloneEntry(target.expectedEntry)) : undefined
+		}));
+
 		return this.writer.enqueue(async () => {
 			const file = this.getTimelineFile(folder);
 			if (!file) return '';
 
-			const entries = await this.loadEntries(folder);
-			if (!entries) return '';
-
 			const eligibleChapters = ChapterSorter.getAllChapters(this.app, this.plugin, folder);
+			const referenceIndex = ChapterSorter.createReferenceIndex(this.app, this.plugin, folder, {
+				eligibleChapters,
+				sourcePath: file.path
+			});
 			let targetFile: TFile | null = null;
 
 			if (chapterTarget instanceof TFile) {
 				targetFile = chapterTarget;
 			} else if (typeof chapterTarget === 'string') {
-				targetFile = this.resolveChapterFile(chapterTarget, folder, file.path, eligibleChapters);
+				targetFile = referenceIndex.resolve(chapterTarget);
 			}
 
 			if (!targetFile) {
-				// 无法唯一确定目标章节文件时，不得修改任何已有关联
 				return await this.app.vault.cachedRead(file);
 			}
 
-			// 计算插入链接时使用的文本：有重名时使用相对路径，无重名使用 basename
 			const linkTextToAdd = ChapterSorter.generateChapterLinktext(
 				this.app,
 				this.plugin,
@@ -856,70 +1257,122 @@ export class TimelineManager {
 			);
 
 			const isLinkMatching = (link: string): boolean => {
-				const resolved = this.resolveChapterFile(link, folder, file.path, eligibleChapters);
+				const resolved = referenceIndex.resolve(link);
 				return resolved !== null && resolved.path === targetFile.path;
 			};
 
-			// 1. Remove from all entries
-			for (const entry of entries) {
-				if (entry.items) {
-					for (const item of entry.items) {
-						if (item.chapter) {
-							const chapters = item.chapter.split(/[,，]/).map(c => c.trim()).filter(Boolean);
-							const newChapters = chapters.filter(c => !isLinkMatching(c));
-							item.chapter = newChapters.join(', ');
+			let finalContent = '';
+			let writeSuccess = false;
+
+			await this.app.vault.process(file, (existing) => {
+				const latestEntries = this.parseEntries(existing, folder);
+
+				// STEP 1: If targetEvents is not empty, resolve and validate ALL targets BEFORE removing any links!
+				interface ResolvedTarget {
+					entry: TimelineEntry;
+					itemIndex: number;
+				}
+				const resolvedTargets: ResolvedTarget[] = [];
+
+				for (const target of frozenTargetEvents) {
+					let matchedEntry: TimelineEntry | undefined;
+					if (target.expectedEntry) {
+						const resolvedIdx = this.resolveTargetIndex(
+							latestEntries,
+							target.entryIndex !== undefined ? target.entryIndex : -1,
+							target.expectedEntry
+						);
+						if (resolvedIdx === -1) {
+							new Notice(t('timeline.conflict-notice'));
+							throw new Error(t('timeline.conflict-notice'));
+						}
+						matchedEntry = latestEntries[resolvedIdx];
+					} else {
+						if (target.entryIndex !== undefined) {
+							if (!Number.isInteger(target.entryIndex) || target.entryIndex < 0 || target.entryIndex >= latestEntries.length) {
+								new Notice(t('timeline.conflict-notice'));
+								throw new Error(t('timeline.conflict-notice'));
+							}
+							matchedEntry = latestEntries[target.entryIndex];
+						} else if (target.time) {
+							const matches = latestEntries.filter(e => e.time === target.time);
+							if (matches.length === 1) {
+								matchedEntry = matches[0];
+							} else {
+								new Notice(t('timeline.conflict-notice'));
+								throw new Error(t('timeline.conflict-notice'));
+							}
 						}
 					}
-					entry.chapter = entry.items.map(it => it.chapter).filter(Boolean).join(', ');
-				} else if (entry.chapter) {
-					const chapters = entry.chapter.split(/[,，]/).map(c => c.trim()).filter(Boolean);
-					const newChapters = chapters.filter(c => !isLinkMatching(c));
-					entry.chapter = newChapters.join(', ');
-				}
-			}
 
-			// 2. Add to target events
-			for (const target of targetEvents) {
-				const entry = entries.find(e => e.time === target.time);
-				if (entry) {
-					if (!entry.items || entry.items.length === 0) {
-						entry.items = [{ description: entry.description, chapter: '' }];
+					if (!matchedEntry) {
+						new Notice(t('timeline.conflict-notice'));
+						throw new Error(t('timeline.conflict-notice'));
 					}
-					
-					const itemIdx = target.itemIndex !== undefined && target.itemIndex >= 0 && target.itemIndex < entry.items.length 
-						? target.itemIndex 
-						: 0; // Default to first item
-						
-					const item = entry.items[itemIdx];
-					const chapters = item.chapter ? item.chapter.split(/[,，]/).map(c => c.trim()).filter(Boolean) : [];
-					
-					// Compare using isLinkMatching to avoid adding duplicate links
-					const exists = chapters.some(c => isLinkMatching(c));
-					if (!exists) {
+
+					if (!matchedEntry.items || matchedEntry.items.length === 0) {
+						matchedEntry.items = [{ description: matchedEntry.description, chapter: '' }];
+					}
+
+					let itemIdx = 0;
+					if (target.itemIndex !== undefined) {
+						if (!Number.isInteger(target.itemIndex) || target.itemIndex < 0 || target.itemIndex >= matchedEntry.items.length) {
+							new Notice(t('timeline.conflict-notice'));
+							throw new Error(t('timeline.conflict-notice'));
+						}
+						itemIdx = target.itemIndex;
+					}
+
+					resolvedTargets.push({
+						entry: matchedEntry,
+						itemIndex: itemIdx
+					});
+				}
+
+				// STEP 2: Only after all targets are verified, remove existing links from all entries
+				for (const entry of latestEntries) {
+					if (entry.items) {
+						for (const item of entry.items) {
+							if (item.chapter) {
+								const chapters = parseTimelineChapterList(item.chapter);
+								const newChapters = chapters.filter(c => !isLinkMatching(c));
+								item.chapter = serializeTimelineChapterList(newChapters);
+							}
+						}
+						entry.chapter = aggregateTimelineChapterLists(entry.items.map(it => it.chapter));
+					} else if (entry.chapter) {
+						const chapters = parseTimelineChapterList(entry.chapter);
+						const newChapters = chapters.filter(c => !isLinkMatching(c));
+						entry.chapter = serializeTimelineChapterList(newChapters);
+					}
+				}
+
+				// STEP 3: Add link to the validated targets
+				for (const { entry, itemIndex } of resolvedTargets) {
+					const item = entry.items![itemIndex];
+					const chapters = item.chapter ? parseTimelineChapterList(item.chapter) : [];
+					if (!chapters.some(c => isLinkMatching(c))) {
 						chapters.push(linkTextToAdd);
 					}
-					item.chapter = chapters.join(', ');
-					
-					entry.chapter = entry.items.map(it => it.chapter).filter(Boolean).join(', ');
+					item.chapter = serializeTimelineChapterList(chapters);
+					entry.chapter = aggregateTimelineChapterLists(entry.items!.map(it => it.chapter));
 				}
-			}
 
-			const finalContent = await this.writeAllEntries(file, entries);
-			await this.reconcileFrontmatter(folder, entries, file);
+				let content = '';
+				for (const entry of latestEntries) {
+					content += this.formatEntry(entry);
+				}
+				finalContent = content;
+				writeSuccess = true;
+				return content;
+			});
+
+			if (writeSuccess) {
+				const resultingEntries = this.parseEntries(finalContent, folder);
+				await this.reconcileFrontmatter(folder, resultingEntries, file);
+			}
 			return finalContent;
 		});
 	}
 
-	async writeAllEntries(file: TFile, entries: TimelineEntry[]): Promise<string> {
-		let finalContent = '';
-		await this.app.vault.process(file, (_existing) => {
-			let content = '';
-			for (const entry of entries) {
-				content += this.formatEntry(entry);
-			}
-			finalContent = content;
-			return content;
-		});
-		return finalContent;
-	}
 }

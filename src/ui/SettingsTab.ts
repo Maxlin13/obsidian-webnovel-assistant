@@ -8,14 +8,16 @@ import { MobileFloatingStats } from './MobileFloatingStats';
 import type { FloatingStickyNote } from './StickyNote';
 import type { ThemeScheme } from '../types/settings';
 import { WORKBENCH_BOARD_IDS, getWorkbenchBoardLabel } from './workbenchBoards';
-import { VALIDATION_RULES, DEFAULT_PROOFREADING_SETTINGS } from '../constants';
+import { VALIDATION_RULES, DEFAULT_PROOFREADING_SETTINGS, VIEW_TYPES } from '../constants';
 import type { WebNovelAssistantPlugin } from '../types/plugin';
+import { LoreCardPreview } from './components/LoreCardPreview';
 import { t, setLocale, detectLocale, type Locale } from '../i18n';
 import { getDefaultFileName } from '../i18n/data-keys';
 import { FolderSuggestModal } from './FolderSuggestModal';
 import { FileSuggestModal } from './FileSuggestModal';
 import { Logger } from '../utils/Logger';
 import { formatIgnoredContextSnippet } from '../utils/proofreadingHelpers';
+import { parseDirectorySettingLines, formatDirectorySettingLines } from '../utils/settingHelpers';
 
 class HistoryRestoreConfirmModal extends Modal {
 	constructor(app: App, private onConfirm: () => Promise<void>) {
@@ -316,7 +318,7 @@ export class AccurateCountSettingTab extends PluginSettingTab {
 					.onChange(async (value) => {
 						this.plugin.settings.homepageWelcome = value.trim();
 						await this.plugin.saveSettings();
-						this.plugin.homepageManager?.refreshHomepageViews();
+						void this.plugin.homepageManager?.refreshHomepageViews();
 					}));
 
 			new Setting(containerEl)
@@ -332,8 +334,10 @@ export class AccurateCountSettingTab extends PluginSettingTab {
 					.onChange(async (value: string) => {
 						this.plugin.settings.homepagePinPosition = value as 'none' | 'top' | 'bottom';
 						await this.plugin.saveSettings();
-						if (value !== 'none') {
+						if (value !== 'none' || this.plugin.settings.enableSmartChapterSort) {
 							this.plugin.fileExplorerPatcher.enable();
+						} else {
+							this.plugin.fileExplorerPatcher.disable();
 						}
 						// 触发文件树刷新
 						this.app.workspace.getLeavesOfType('file-explorer').forEach(leaf => {
@@ -346,7 +350,7 @@ export class AccurateCountSettingTab extends PluginSettingTab {
 		}
 
 		let workspaceTextComponent: TextAreaComponent | null = null;
-		let workspaceTempValue = (this.plugin.settings.workspaceFolders || []).join(', ');
+		let workspaceTempValue = formatDirectorySettingLines(this.plugin.settings.workspaceFolders || []);
 
 		const saveWorkspaceAction = async () => {
 			const oldFolders = this.plugin.settings.workspaceFolders || [];
@@ -355,7 +359,7 @@ export class AccurateCountSettingTab extends PluginSettingTab {
 			// 记录在改变 workspaceFolders 之前的旧主页路径
 			const currentPath = this.plugin.homepageManager?.getHomepageFilePath();
 
-			const parsedFolders = workspaceTempValue.trim() ? workspaceTempValue.split(/[,，]+/).map(f => f.trim()).filter(Boolean) : [];
+			const parsedFolders = parseDirectorySettingLines(workspaceTempValue);
 
 			if (JSON.stringify(oldFolders) === JSON.stringify(parsedFolders)) {
 				return;
@@ -390,7 +394,7 @@ export class AccurateCountSettingTab extends PluginSettingTab {
 			if (this.plugin.settings.showExplorerCounts) {
 				void this.plugin.buildFolderCache();
 			}
-			this.plugin.homepageManager?.refreshHomepageViews();
+			void this.plugin.homepageManager?.refreshHomepageViews();
 		};
 
 		new Setting(containerEl)
@@ -401,10 +405,10 @@ export class AccurateCountSettingTab extends PluginSettingTab {
 				.setTooltip(t('setting.select-folder-tooltip'))
 				.onClick(() => {
 					new FolderSuggestModal(this.app, (folder) => {
-						const currentArr = workspaceTempValue.trim() ? workspaceTempValue.split(/[,，]+/).map(f => f.trim()).filter(Boolean) : [];
+						const currentArr = parseDirectorySettingLines(workspaceTempValue);
 						if (!currentArr.includes(folder.path)) {
 							currentArr.push(folder.path);
-							workspaceTempValue = currentArr.join(', ');
+							workspaceTempValue = formatDirectorySettingLines(currentArr);
 							workspaceTextComponent?.setValue(workspaceTempValue);
 							saveWorkspaceAction().catch(console.error);
 						}
@@ -437,16 +441,16 @@ export class AccurateCountSettingTab extends PluginSettingTab {
 					if (this.plugin.settings.showExplorerCounts) {
 						void this.plugin.buildFolderCache();
 					}
-					this.plugin.homepageManager?.refreshHomepageViews();
+					void this.plugin.homepageManager?.refreshHomepageViews();
 					this.display();
 				}));
 		if (this.plugin.settings.enableStrictChapterMode) {
 			let exceptionTextComponent: TextAreaComponent | null = null;
-			let exceptionTempValue = (this.plugin.settings.strictChapterExceptions || []).join(', ');
+			let exceptionTempValue = formatDirectorySettingLines(this.plugin.settings.strictChapterExceptions || []);
 
 			const saveExceptionAction = async () => {
 				const oldExceptions = this.plugin.settings.strictChapterExceptions || [];
-				const parsedExceptions = exceptionTempValue.trim() ? exceptionTempValue.split(/[,，]+/).map(f => f.trim()).filter(Boolean) : [];
+				const parsedExceptions = parseDirectorySettingLines(exceptionTempValue);
 
 				if (JSON.stringify(oldExceptions) === JSON.stringify(parsedExceptions)) {
 					return;
@@ -460,7 +464,7 @@ export class AccurateCountSettingTab extends PluginSettingTab {
 				if (this.plugin.settings.showExplorerCounts) {
 					void this.plugin.buildFolderCache();
 				}
-				this.plugin.homepageManager?.refreshHomepageViews();
+				void this.plugin.homepageManager?.refreshHomepageViews();
 			};
 
 			new Setting(containerEl)
@@ -471,10 +475,10 @@ export class AccurateCountSettingTab extends PluginSettingTab {
 					.setTooltip(t('setting.select-folder-tooltip'))
 					.onClick(() => {
 						new FolderSuggestModal(this.app, (folder) => {
-							const currentArr = exceptionTempValue.trim() ? exceptionTempValue.split(/[,，]+/).map(f => f.trim()).filter(Boolean) : [];
+							const currentArr = parseDirectorySettingLines(exceptionTempValue);
 							if (!currentArr.includes(folder.path)) {
 								currentArr.push(folder.path);
-								exceptionTempValue = currentArr.join(', ');
+								exceptionTempValue = formatDirectorySettingLines(currentArr);
 								exceptionTextComponent?.setValue(exceptionTempValue);
 								saveExceptionAction().catch(console.error);
 							}
@@ -564,7 +568,7 @@ export class AccurateCountSettingTab extends PluginSettingTab {
 				.onChange(async (value) => {
 					this.plugin.settings.enableSmartChapterSort = value;
 					await this.plugin.saveSettings();
-					if (value) this.plugin.fileExplorerPatcher.enable();
+					if (value || this.plugin.settings.homepagePinPosition !== 'none') this.plugin.fileExplorerPatcher.enable();
 					else this.plugin.fileExplorerPatcher.disable();
 					this.display();
 				}));
@@ -610,6 +614,34 @@ export class AccurateCountSettingTab extends PluginSettingTab {
 	}
 
 	// ── 字数统计设置 ──
+	private async refreshWordCountConfiguration(): Promise<void> {
+		new Notice(t('notice.word-count-recalculating'));
+		this.plugin.cacheManager.clearCache();
+		if (this.plugin.settings.showExplorerCounts) {
+			await this.plugin.cacheManager.buildInitialCache(
+				this.plugin.app.vault,
+				this.plugin.calculateAccurateWords.bind(this.plugin),
+				this.plugin.cacheManager.isEligibleForTotalWordCount.bind(this.plugin.cacheManager)
+			);
+			this.plugin.refreshFolderCounts();
+		} else {
+			await this.plugin.cacheManager.saveCache();
+		}
+
+		if (this.plugin.editorTracker) {
+			await this.plugin.editorTracker.handleFileChange();
+		} else {
+			this.plugin.updateWordCount();
+		}
+
+		this.app.workspace.trigger('webnovel:word-count-gutter-settings-changed');
+		this.plugin.refreshStatusViews(true, true);
+		this.plugin.mobileFloatingStats?.update();
+		if (this.plugin.settings.enableHomepage) {
+			void this.plugin.homepageManager?.refreshHomepageViews();
+		}
+	}
+
 	private displayWordCountSettings(containerEl: HTMLElement): void {
 		new Setting(containerEl).setName(t('setting.word-count-display')).setHeading();
 
@@ -624,9 +656,18 @@ export class AccurateCountSettingTab extends PluginSettingTab {
 				.onChange(async (value: string) => {
 					this.plugin.settings.wordCountMethod = value as 'webnovel' | 'standard' | 'obsidian';
 					await this.plugin.saveSettings();
-					new Notice(t('notice.word-count-recalculating'));
-					await this.plugin.buildFolderCache();
-					this.plugin.updateWordCount();
+					await this.refreshWordCountConfiguration();
+				}));
+
+		new Setting(containerEl)
+			.setName(t('setting.include-footnotes'))
+			.setDesc(t('setting.include-footnotes-desc'))
+			.addToggle(toggle => toggle
+				.setValue(this.plugin.settings.includeFootnotes ?? false)
+				.onChange(async (value: boolean) => {
+					this.plugin.settings.includeFootnotes = value;
+					await this.plugin.saveSettings();
+					await this.refreshWordCountConfiguration();
 				}));
 
 		new Setting(containerEl)
@@ -1351,6 +1392,24 @@ export class AccurateCountSettingTab extends PluginSettingTab {
 		}
 	}
 
+	private async refreshLoreViews(): Promise<void> {
+		const leaves = [
+			...this.app.workspace.getLeavesOfType(VIEW_TYPES.WORKBENCH),
+			...this.app.workspace.getLeavesOfType(VIEW_TYPES.LORE_OVERVIEW)
+		];
+		const results = await Promise.allSettled(leaves.map(async leaf => {
+			const view = leaf.view as { reloadBoard?: () => Promise<void> | void } | undefined;
+			if (typeof view?.reloadBoard === 'function') {
+				await view.reloadBoard();
+			}
+		}));
+		for (const result of results) {
+			if (result.status === 'rejected') {
+				Logger.error('[SettingsTab] 设定看板异步重载失败:', result.reason);
+			}
+		}
+	}
+
 	// ── 普通编辑打字机设置 ──
 	private displayEditorTypewriterSettings(containerEl: HTMLElement): void {
 		new Setting(containerEl).setName(t('setting.editor-typewriter-title')).setHeading();
@@ -1806,7 +1865,57 @@ export class AccurateCountSettingTab extends PluginSettingTab {
 
 				text.inputEl.addEventListener('change', () => { saveAction().catch(console.error); });
 				text.inputEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); text.inputEl.blur(); } });
-			})
+			});
+
+		new Setting(containerEl)
+			.setName(t('setting.series-lore-folder-name'))
+			.setDesc(t('setting.series-lore-folder-name-desc'))
+			.addText(text => {
+				const oldName = this.plugin.settings.seriesLoreFolderName || getDefaultFileName('seriesLoreFolderName');
+				text.setPlaceholder(t('setting.series-lore-folder-name-placeholder'))
+					.setValue(oldName);
+				let tempValue = oldName;
+				text.onChange((value: string) => { tempValue = value.trim(); });
+
+				const saveAction = async () => {
+					const currentOldName = this.plugin.settings.seriesLoreFolderName || getDefaultFileName('seriesLoreFolderName');
+					const newName = tempValue || getDefaultFileName('seriesLoreFolderName');
+					if (newName === currentOldName) return;
+
+					if (newName.includes('..') || newName.includes('/') || newName.includes('\\')) {
+						new Notice(t('corkboard.rename-failed') || '重命名失败，名称非法');
+						text.setValue(currentOldName);
+						return;
+					}
+
+					const result = await this.plugin.renameAllSeriesLoreFolders(currentOldName, newName);
+					if (result.failed > 0) {
+						if (result.renamed > 0) {
+							// 部分作品重命名成功，部分作品失败/遗留：提示部分完成，绝不宣称全部重命名
+							this.plugin.settings.seriesLoreFolderName = newName;
+							await this.plugin.saveSettings();
+							new Notice(t('notice.files-renamed', { count: String(result.renamed) }) + ` (${result.renamed}/${result.total})`);
+						} else {
+							// 全部作品重命名失败：为防止设定失效且数据不可访问，不更新配置
+							text.setValue(currentOldName);
+							new Notice(t('corkboard.rename-failed') || '重命名失败');
+							await this.plugin.characterManager?.rebuildCache();
+							return;
+						}
+					} else {
+						// 全部重命名成功或无旧文件夹需重命名
+						this.plugin.settings.seriesLoreFolderName = newName;
+						await this.plugin.saveSettings();
+						if (result.renamed > 0) {
+							new Notice(t('notice.files-renamed', { count: String(result.renamed) }));
+						}
+					}
+					await this.plugin.characterManager?.rebuildCache();
+				};
+
+				text.inputEl.addEventListener('change', () => { saveAction().catch(console.error); });
+				text.inputEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); text.inputEl.blur(); } });
+			});
 
 		// 移动端开启设定悬浮/点击卡片开关（仅在移动端显示，电脑端屏蔽）
 		if (isMobile()) {
@@ -1831,6 +1940,63 @@ export class AccurateCountSettingTab extends PluginSettingTab {
 					this.plugin.settings.lorePopoverCollapse = value;
 					await this.plugin.saveSettings();
 				}));
+
+		// 设定卡片大预览总开关
+		new Setting(containerEl)
+			.setName(t('setting.lore-card-preview-enabled'))
+			.setDesc(t('setting.lore-card-preview-enabled-desc'))
+			.addToggle(toggle => toggle
+				.setValue(this.plugin.settings.loreCardPreviewEnabled)
+				.onChange(async (value: boolean) => {
+					this.plugin.settings.loreCardPreviewEnabled = value;
+					if (!value) {
+						LoreCardPreview.closeAll();
+					}
+					try {
+						await this.plugin.saveSettings();
+						await this.refreshLoreViews();
+					} catch (error) {
+						Logger.error('[SettingsTab] 保存设定卡片预览设置或刷新视图失败:', error);
+					} finally {
+						this.display();
+					}
+				}));
+
+		if (this.plugin.settings.loreCardPreviewEnabled) {
+			// 设定卡片悬停大预览开关（全平台生效，受总开关控制，保留用户独立偏好）
+			new Setting(containerEl)
+				.setName(t('setting.lore-card-hover-preview'))
+				.setDesc(t('setting.lore-card-hover-preview-desc'))
+				.addToggle(toggle => toggle
+					.setValue(this.plugin.settings.loreCardHoverPreview)
+					.onChange(async (value: boolean) => {
+						this.plugin.settings.loreCardHoverPreview = value;
+						await this.plugin.saveSettings();
+					}));
+
+			// 预览面板常驻与数量上限
+			new Setting(containerEl)
+				.setName(t('setting.lore-card-preview-persistent'))
+				.setDesc(t('setting.lore-card-preview-persistent-desc'))
+				.addToggle(toggle => toggle
+					.setValue(this.plugin.settings.loreCardPreviewPersistent)
+					.onChange(async (value: boolean) => {
+						this.plugin.settings.loreCardPreviewPersistent = value;
+						await this.plugin.saveSettings();
+					}));
+
+			new Setting(containerEl)
+				.setName(t('setting.lore-card-preview-max-count'))
+				.setDesc(t('setting.lore-card-preview-max-count-desc'))
+				.addSlider(slider => slider
+					.setLimits(1, 10, 1)
+					.setValue(this.plugin.settings.loreCardPreviewMaxCount || 3)
+					.setDynamicTooltip()
+					.onChange(async (value: number) => {
+						this.plugin.settings.loreCardPreviewMaxCount = value;
+						await this.plugin.saveSettings();
+					}));
+		}
 
 		// 设定图谱是否自动关联提及的设定
 		new Setting(containerEl)

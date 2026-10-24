@@ -118,13 +118,39 @@ function createMockEnvironment(initialOffset = 0) {
 		}
 	};
 
+	const sizerPriorities = new Map<string, string>();
+	let sizerPaddingTop = '';
+	let sizerPaddingBottom = '';
 	const mockSizer = {
 		style: {
-			paddingTop: '',
-			paddingBottom: '',
+			get paddingTop() {
+				return sizerPaddingTop;
+			},
+			set paddingTop(val: string) {
+				sizerPaddingTop = val;
+				sizerPriorities.delete('padding-top');
+			},
+			get paddingBottom() {
+				return sizerPaddingBottom;
+			},
+			set paddingBottom(val: string) {
+				sizerPaddingBottom = val;
+				sizerPriorities.delete('padding-bottom');
+			},
+			getPropertyPriority: vi.fn((prop: string) => sizerPriorities.get(prop) ?? ''),
+			setProperty: vi.fn((prop: string, val: string, priority = '') => {
+				if (prop === 'padding-top') sizerPaddingTop = val;
+				if (prop === 'padding-bottom') sizerPaddingBottom = val;
+				if (priority) {
+					sizerPriorities.set(prop, priority);
+				} else {
+					sizerPriorities.delete(prop);
+				}
+			}),
 			removeProperty: vi.fn((prop: string) => {
-				if (prop === 'padding-top') mockSizer.style.paddingTop = '';
-				if (prop === 'padding-bottom') mockSizer.style.paddingBottom = '';
+				if (prop === 'padding-top') sizerPaddingTop = '';
+				if (prop === 'padding-bottom') sizerPaddingBottom = '';
+				sizerPriorities.delete(prop);
 			})
 		}
 	};
@@ -2041,6 +2067,126 @@ describe('TypewriterExtension - Focus Loss & Offscreen Coordinate Guards', () =>
 	});
 
 	describe('TypewriterExtension - Opening Lines & Sizer Padding Resilience', () => {
+		it('preserves existing sizer spacing across tab focus and click updates while disabled', () => {
+			env.mockDocument.body.classList.remove('immersive-mode-active');
+			env.mockSizer.style.paddingTop = '120px';
+			env.mockSizer.style.paddingBottom = '280px';
+			const extension = createTypewriterExtension(env.mockPlugin);
+			const view = env.createMockView(100, true, null, null, false);
+			const instance = (extension as unknown as { create: (v: EditorView) => { update: (u: ViewUpdate) => void; destroy: () => void } }).create(view);
+			for (const hasFocus of [false, true]) {
+				const next = env.createMockView(150, true, null, null, hasFocus);
+				env.mockScroller.dispatchEvent(hasFocus ? 'focusin' : 'focusout');
+				env.mockScroller.dispatchEvent('pointerdown');
+				instance.update({ view: next, state: next.state, selectionSet: true } as ViewUpdate);
+				env.mockDocument.dispatchEvent('pointerup');
+				env.mockWindow.flushRaf();
+			}
+			expect(env.mockSizer.style.paddingTop).toBe('120px');
+			expect(env.mockSizer.style.paddingBottom).toBe('280px');
+			expect(env.mockScroller.scrollTop).toBe(500);
+			expect(env.mockScroller.scrollTo).not.toHaveBeenCalled();
+			instance.destroy();
+		});
+
+		it.each([false, true])('restores original spacing on disable (extension rebuilt: %s)', (rebuild) => {
+			env.mockSizer.style.paddingTop = '120px';
+			env.mockSizer.style.paddingBottom = '280px';
+			const extension = createTypewriterExtension(env.mockPlugin);
+			const view = env.createMockView(100);
+			let instance = (extension as unknown as { create: (v: EditorView) => { update: (u: ViewUpdate) => void; destroy: () => void } }).create(view);
+			expect(env.mockSizer.style.paddingTop).toBe('400px');
+			if (rebuild) {
+				instance.destroy();
+				instance = (createTypewriterExtension(env.mockPlugin) as unknown as { create: (v: EditorView) => typeof instance }).create(view);
+			}
+			env.mockPlugin.settings.immersive.typewriterEnabled = false;
+			instance.update({ view, state: view.state } as ViewUpdate);
+			expect(env.mockSizer.style.paddingTop).toBe('120px');
+			expect(env.mockSizer.style.paddingBottom).toBe('280px');
+			instance.destroy();
+		});
+
+		it('does not restore a stale frozen viewport after disabling', () => {
+			const extension = createTypewriterExtension(env.mockPlugin);
+			const view = env.createMockView(100);
+			const instance = (extension as unknown as { create: (v: EditorView) => { update: (u: ViewUpdate) => void; destroy: () => void } }).create(view);
+			instance.update({ view, state: view.state } as ViewUpdate);
+			env.mockWindow.flushRaf();
+			env.mockScroller.scrollTop = 500;
+			env.mockScroller.dispatchEvent('focusout');
+			env.mockPlugin.settings.immersive.typewriterEnabled = false;
+			env.mockScroller.scrollTop = 900;
+			env.mockScroller.dispatchEvent('scroll');
+			env.mockWindow.flushRaf();
+			expect(env.mockScroller.scrollTop).toBe(900);
+			instance.update({ view, state: view.state } as ViewUpdate);
+			expect(env.mockScroller.scrollTop).toBe(900);
+			instance.destroy();
+		});
+
+		it('restores latest external padding and priority rewritten while typewriter was active', () => {
+			env.mockSizer.style.paddingTop = '100px';
+			env.mockSizer.style.paddingBottom = '200px';
+			const extension = createTypewriterExtension(env.mockPlugin);
+			const view = env.createMockView(100);
+			const instance = (extension as unknown as { create: (v: EditorView) => { update: (u: ViewUpdate) => void; destroy: () => void } }).create(view);
+
+			// 1. Typewriter active: initial centering applied (400px / 400px, no priority)
+			expect(env.mockSizer.style.paddingTop).toBe('400px');
+			expect(env.mockSizer.style.paddingBottom).toBe('400px');
+			expect(env.mockSizer.style.getPropertyPriority('padding-top')).toBe('');
+
+			// 2. External plugin (e.g. Pixel Banner) rewrites padding while typewriter remains active
+			env.mockSizer.style.setProperty('padding-top', '260px', 'important');
+			env.mockSizer.style.setProperty('padding-bottom', '140px', '');
+
+			// 3. Subsequent WNA update occurs while still active (e.g. user typing / cursor move)
+			instance.update({ view, state: view.state, docChanged: false, selectionSet: false } as unknown as ViewUpdate);
+			// WNA reapplies centering padding and clears priority
+			expect(env.mockSizer.style.paddingTop).toBe('400px');
+			expect(env.mockSizer.style.paddingBottom).toBe('400px');
+			expect(env.mockSizer.style.getPropertyPriority('padding-top')).toBe('');
+
+			// 4. Disable typewriter
+			env.mockPlugin.settings.immersive.typewriterEnabled = false;
+			instance.update({ view, state: view.state } as ViewUpdate);
+
+			// 5. The latest external padding and priority are restored (not the stale 100px / 200px)
+			expect(env.mockSizer.style.paddingTop).toBe('260px');
+			expect(env.mockSizer.style.getPropertyPriority('padding-top')).toBe('important');
+			expect(env.mockSizer.style.paddingBottom).toBe('140px');
+			expect(env.mockSizer.style.getPropertyPriority('padding-bottom')).toBe('');
+
+			instance.destroy();
+		});
+
+		it('does not mistake prior applied typewriter padding for an external write when offset changes', () => {
+			env.mockSizer.style.paddingTop = '120px';
+			env.mockSizer.style.paddingBottom = '280px';
+			const extension = createTypewriterExtension(env.mockPlugin);
+			const view = env.createMockView(100);
+			const instance = (extension as unknown as { create: (v: EditorView) => { update: (u: ViewUpdate) => void; destroy: () => void } }).create(view);
+
+			// Initial target padding applied: 400px / 400px
+			expect(env.mockSizer.style.paddingTop).toBe('400px');
+			expect(env.mockSizer.style.paddingBottom).toBe('400px');
+
+			// Offset changes to +20%: target becomes 560px / 240px
+			env.mockPlugin.settings.immersive.typewriterCenterOffset = 20;
+			instance.update({ view, state: view.state, docChanged: false, selectionSet: false } as unknown as ViewUpdate);
+			expect(env.mockSizer.style.paddingTop).toBe('560px');
+			expect(env.mockSizer.style.paddingBottom).toBe('240px');
+
+			// Disable typewriter -> original 120px / 280px must be restored, not 400px
+			env.mockPlugin.settings.immersive.typewriterEnabled = false;
+			instance.update({ view, state: view.state } as ViewUpdate);
+			expect(env.mockSizer.style.paddingTop).toBe('120px');
+			expect(env.mockSizer.style.paddingBottom).toBe('280px');
+
+			instance.destroy();
+		});
+
 		it('applies direct inline paddingTop and paddingBottom to .cm-sizer and cleans them up on disable', () => {
 			const extension = createTypewriterExtension(env.mockPlugin);
 			const view = env.createMockView(0);
@@ -2231,6 +2377,110 @@ describe('TypewriterExtension - Focus Loss & Offscreen Coordinate Guards', () =>
 			// Should NOT jump back to pos 500
 			const dispatchMock = view.dispatch as unknown as ReturnType<typeof vi.fn>;
 			expect(dispatchMock).not.toHaveBeenCalled();
+
+			pluginInstance.destroy();
+		});
+
+		it('does not re-arm frozen viewport when unfocused viewport update happens during touch scroll', () => {
+			const extension = createTypewriterExtension(env.mockPlugin);
+			const view = env.createMockView(500, true);
+			const pluginInstance = (extension as unknown as { create: (v: EditorView) => { update: (u: ViewUpdate) => void; destroy: () => void } }).create(view);
+
+			// Initial center
+			pluginInstance.update({ view, state: view.state, docChanged: false, selectionSet: false } as unknown as ViewUpdate);
+			env.mockWindow.flushRaf();
+
+			// Simulated parent in-memory probe:
+			// 1. Touch gesture starts at scrollTop 320
+			env.mockScroller.scrollTop = 320;
+			env.mockScroller.dispatchEvent('touchstart');
+			env.mockScroller.dispatchEvent('touchmove');
+
+			// 2. Viewport update occurs while editor is unfocused (view.hasFocus = false)
+			(view as { hasFocus: boolean }).hasFocus = false;
+			pluginInstance.update({ view, state: view.state, docChanged: false, selectionSet: false } as unknown as ViewUpdate);
+
+			// 3. Native scroll moves viewport to 280 and dispatches scroll event
+			env.mockScroller.scrollTop = 280;
+			env.mockScroller.dispatchEvent('scroll');
+
+			// Must not reset back to 320
+			expect(env.mockScroller.scrollTop).toBe(280);
+
+			pluginInstance.destroy();
+		});
+
+		it('does not re-arm frozen viewport during inertia scroll after touch release with repeated geometry updates and blur', () => {
+			const extension = createTypewriterExtension(env.mockPlugin);
+			const view = env.createMockView(500, true);
+			const pluginInstance = (extension as unknown as { create: (v: EditorView) => { update: (u: ViewUpdate) => void; destroy: () => void } }).create(view);
+
+			pluginInstance.update({ view, state: view.state, docChanged: false, selectionSet: false } as unknown as ViewUpdate);
+			env.mockWindow.flushRaf();
+
+			// User performs touch scroll
+			env.mockScroller.scrollTop = 400;
+			env.mockScroller.dispatchEvent('touchstart');
+			env.mockScroller.dispatchEvent('touchmove');
+			// Finger lifted (inertia begins)
+			env.mockDocument.dispatchEvent('touchend');
+
+			// Viewport updates and geometry updates happen while unfocused during momentum
+			(view as { hasFocus: boolean }).hasFocus = false;
+			pluginInstance.update({ view, state: view.state, docChanged: false, selectionSet: false, geometryChanged: true } as unknown as ViewUpdate);
+
+			// Window blur or focusout occurs during manual review
+			env.mockScroller.dispatchEvent('focusout');
+			env.mockWindow.dispatchEvent('blur');
+
+			// Inertial scroll moves scrollTop to 200
+			env.mockScroller.scrollTop = 200;
+			env.mockScroller.dispatchEvent('scroll');
+			env.mockWindow.flushRaf();
+
+			// Viewport must remain at 200 and not snap back to 400
+			expect(env.mockScroller.scrollTop).toBe(200);
+
+			pluginInstance.destroy();
+		});
+
+		it('does not re-arm frozen viewport during wheel manual review when unfocused or losing focus', () => {
+			const extension = createTypewriterExtension(env.mockPlugin);
+			const view = env.createMockView(500, true);
+			const pluginInstance = (extension as unknown as { create: (v: EditorView) => { update: (u: ViewUpdate) => void; destroy: () => void } }).create(view);
+
+			pluginInstance.update({ view, state: view.state, docChanged: false, selectionSet: false } as unknown as ViewUpdate);
+			env.mockWindow.flushRaf();
+
+			env.mockScroller.scrollTop = 450;
+			env.mockScroller.dispatchEvent('wheel');
+
+			// Editor unfocused, geometry update arrives
+			(view as { hasFocus: boolean }).hasFocus = false;
+			env.mockScroller.dispatchEvent('focusout');
+			pluginInstance.update({ view, state: view.state, docChanged: false, selectionSet: false, geometryChanged: true } as unknown as ViewUpdate);
+
+			// Further scrolling to 150
+			env.mockScroller.scrollTop = 150;
+			env.mockScroller.dispatchEvent('scroll');
+			env.mockWindow.flushRaf();
+
+			expect(env.mockScroller.scrollTop).toBe(150);
+
+			// Deliberate user input resumes follow
+			(view as { hasFocus: boolean }).hasFocus = true;
+			env.mockScroller.dispatchEvent('focusin');
+			(view.dispatch as unknown as ReturnType<typeof vi.fn>).mockClear();
+			pluginInstance.update({
+				view,
+				state: view.state,
+				docChanged: true,
+				selectionSet: false,
+				transactions: [{ annotation: () => 'input.type' }]
+			} as unknown as ViewUpdate);
+			env.mockWindow.flushRaf();
+
+			expect(view.dispatch).toHaveBeenCalled();
 
 			pluginInstance.destroy();
 		});

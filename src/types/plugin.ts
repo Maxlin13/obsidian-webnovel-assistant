@@ -42,6 +42,7 @@ import type { TypographyManager } from '../services/TypographyManager';
 import type { ChapterMergeManager } from '../services/ChapterMergeManager';
 import type { ProofreadingManager } from '../services/ProofreadingManager';
 import type { WritingJourneyService } from '../services/WritingJourneyService';
+import type { ImmersiveReferenceManager } from '../services/ImmersiveReferenceManager';
 
 // ==========================================
 // 辅助类型
@@ -91,6 +92,7 @@ export interface ViewContext {
 	toggleTimelineView(): Promise<void>;
 	toggleFloatingNotesVisibility(): Promise<void>;
 	refreshStatusViews(includeChart?: boolean, immediate?: boolean): void;
+	refreshStatusTimers(): void;
 }
 
 /** 样式管理相关 */
@@ -169,6 +171,7 @@ export interface WebNovelAssistantPlugin extends
 	workerManager: WorkerManager;
 	markdownPostProcessor: MarkdownPostProcessor;
 	immersiveModeManager: ImmersiveModeManager;
+	immersiveReferenceManager: ImmersiveReferenceManager;
 	fileEventManager: FileEventManager;
 	statisticsManager: StatisticsManager;
 
@@ -212,4 +215,12 @@ export interface WebNovelAssistantPlugin extends
 		isPluginGeneratedFile(basename: string): boolean;
 		/** 重命名工作区内所有功能性文档/文件夹（支持多语言候选名） */
 		renameAllFunctionalFiles(oldName: string, newName: string, type: 'file' | 'folder', field?: DefaultFileNameKey): Promise<number>;
+		/** 重命名所有已识别作品内的公共系列设定子文件夹 */
+		renameAllSeriesLoreFolders(oldName: string, newName: string): Promise<SeriesLoreRenameResult>;
+}
+
+export interface SeriesLoreRenameResult {
+	renamed: number;
+	failed: number;
+	total: number;
 }

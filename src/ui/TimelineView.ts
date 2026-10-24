@@ -1,6 +1,6 @@
-import type { WorkspaceLeaf, TFile } from 'obsidian';
+import type { App, WorkspaceLeaf, TFile } from 'obsidian';
 import { Notice, setIcon } from 'obsidian';
-import type { TimelineEntry, TimelineManager } from '../services/TimelineManager';
+import { filterTimelineEntries, parseTimelineChapterList, type TimelineEntry, type TimelineItem, type TimelineManager } from '../services/TimelineManager';
 import { CreativeView } from './CreativeView';
 import { rafThrottle } from '../utils/dom';
 import { t } from '../i18n';
@@ -8,12 +8,14 @@ import { getDefaultFileName } from '../i18n/data-keys';
 import { ChapterSorter } from '../services/ChapterSorter';
 import { TimelineAddModal } from './TimelineAddModal';
 import { smartLocateAndHighlight } from '../utils/leaf';
-import { getFileVolumePath } from '../utils/chapterDisplayOrder';
 import type { CurrentBookContextPlugin } from '../utils/path';
-import type { TimelineFormContext, TimelineFormSettings } from './components/TimelineFormComponent';
+import { TimelineFormComponent, type TimelineFormContext, type TimelineFormSettings } from './components/TimelineFormComponent';
+import { MultiSelectFilterRow } from './components/MultiSelectFilterRow';
+import { renderLoreBadges, type LoreBadgePlugin } from '../utils/badge';
 
 import type { AccurateCountSettings } from '../types/settings';
 import type { HomepageManager } from '../services/HomepageManager';
+import type { CharacterManager } from '../services/CharacterManager';
 
 export const TIMELINE_VIEW_TYPE = 'wn-timeline-view';
 
@@ -22,6 +24,7 @@ export type TimelineViewManager = Pick<
 	| 'getTimelineFile'
 	| 'createTimelineFile'
 	| 'parseEntries'
+	| 'findEntryHeadingOffset'
 	| 'appendEntry'
 	| 'updateEntry'
 	| 'deleteEntry'
@@ -29,18 +32,32 @@ export type TimelineViewManager = Pick<
 >;
 
 export type TimelineViewSettings = TimelineFormSettings &
-	Pick<AccurateCountSettings, 'workspaceFolders' | 'loreFolderName' | 'foreshadowing' | 'novelInfo'>;
+	Pick<AccurateCountSettings, 'workspaceFolders' | 'loreFolderName' | 'foreshadowing' | 'novelInfo' | 'enableMobileLorePopover' | 'lorePopoverCollapse'>;
 
 export type TimelineViewHomepageManager = Pick<HomepageManager, 'getNovelFolders'> & {
 	getHomepageFilePath(): string;
 };
 
+export type TimelineViewCharacterManager = Pick<
+	CharacterManager,
+	| 'getCharactersForBook'
+	| 'getCharacterFile'
+	| 'getLoreEntriesInFileOrder'
+	| 'findLoreFolder'
+	| 'createLoreEntry'
+	| 'getLoreContent'
+	| 'updateLoreContent'
+>;
+
 export interface TimelineViewPlugin
 	extends Omit<CurrentBookContextPlugin, 'settings' | 'homepageManager'>,
-		Omit<TimelineFormContext, 'settings' | 'homepageManager'> {
+		Omit<TimelineFormContext, 'settings' | 'homepageManager' | 'characterManager'>,
+		Omit<LoreBadgePlugin, 'app' | 'settings' | 'characterManager'> {
+	app: App;
 	settings: TimelineViewSettings;
 	homepageManager?: TimelineViewHomepageManager;
 	timelineManager: TimelineViewManager;
+	characterManager: TimelineViewCharacterManager;
 }
 
 /**
@@ -50,8 +67,11 @@ export interface TimelineViewPlugin
 export class TimelineView extends CreativeView<TimelineViewPlugin> {
 	private manager!: TimelineViewManager;
 	private editingIndex: number = -1;
-	private filterType: string = 'all';
+	private selectedTypes: Set<string> = new Set();
+	private selectedLores: Set<string> = new Set();
 	private isDescending: boolean = false;
+	private dragTimeout: { win: Window; id: number } | null = null;
+	private dragFrameCleanups = new Set<() => void>();
 
 	constructor(leaf: WorkspaceLeaf, plugin: TimelineViewPlugin) {
 		super(leaf, plugin);
@@ -68,26 +88,27 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 
 	protected async onFolderChange() {
 		this.editingIndex = -1;
-		this.filterType = 'all';
-		this.app.workspace.trigger('timeline-filter-changed', 'all');
+		this.selectedTypes.clear();
+		this.selectedLores.clear();
 		await this.refresh();
 	}
 
-	private getEventColor(type: string): string {
-		const types = this.plugin.settings.timeline?.defaultTypes || [];
-		const index = types.indexOf(type);
-		if (index === -1) return 'var(--text-accent)';
+	private cancelDragTimeout(): void {
+		if (this.dragTimeout !== null) {
+			this.dragTimeout.win.clearTimeout(this.dragTimeout.id);
+			this.dragTimeout = null;
+		}
+	}
 
-		const colors = [
-			'var(--color-red)',
-			'var(--color-blue)',
-			'var(--color-green)',
-			'var(--color-orange)',
-			'var(--color-purple)',
-			'var(--color-cyan)',
-			'var(--color-pink)'
-		];
-		return colors[index % colors.length];
+	private cancelDragFrames(): void {
+		for (const cancel of this.dragFrameCleanups) cancel();
+		this.dragFrameCleanups.clear();
+	}
+
+	async onClose() {
+		this.cancelDragFrames();
+		this.cancelDragTimeout();
+		await super.onClose();
 	}
 
 	/**
@@ -99,17 +120,42 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 
 	private getTypeFilterOptions(entries: TimelineEntry[]): string[] {
 		const fromSettings = this.plugin.settings.timeline?.defaultTypes || [];
-		const fromEntries = entries.map(e => e.type).filter(Boolean);
+		const fromEntries = entries.map(e => e.type).filter((type): type is string => Boolean(type));
 		return [...new Set([...fromSettings, ...fromEntries])];
 	}
 
-	async refresh() {
-		const file = this.manager.getTimelineFile(this.currentFolder);
-		const content = file ? await this.app.vault.read(file) : null;
-		await this.renderFromContent(content);
+	private getLoreFilterOptions(entries: TimelineEntry[]): string[] {
+		const lores: string[] = [];
+		for (const entry of entries) {
+			for (const lore of entry.lores || []) {
+				if (!lores.includes(lore)) {
+					lores.push(lore);
+				}
+			}
+		}
+		return lores;
 	}
 
-	async renderFromContent(content: string | null) {
+	async refresh() {
+		if (this.isViewClosed) return;
+		const targetFolder = this.currentFolder;
+		const reqGen = ++this.refreshGeneration;
+		const file = this.manager.getTimelineFile(targetFolder);
+		const filePath = file?.path;
+		const content = file ? await this.app.vault.read(file) : null;
+		if (!this.isRefreshCurrent(reqGen, targetFolder) || file?.path !== filePath) {
+			return;
+		}
+		await this.renderFromContent(content, targetFolder);
+	}
+
+	async renderFromContent(content: string | null, targetFolder?: string) {
+		if (this.isViewClosed) return;
+		const folder = targetFolder ?? this.currentFolder;
+		if (targetFolder !== undefined && this.currentFolder !== targetFolder) return;
+		const generation = ++this.refreshGeneration;
+		this.cancelDragFrames();
+		this.cancelDragTimeout();
 		const container = this.containerEl.children[1] as HTMLElement;
 		container.empty();
 		container.addClass('wn-timeline-view-container');
@@ -131,7 +177,6 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 
 		const toggleSort = () => {
 			this.isDescending = !this.isDescending;
-			this.app.workspace.trigger('timeline-order-changed', this.isDescending);
 			void this.refresh();
 		};
 		sortToggle.onclick = toggleSort;
@@ -146,17 +191,19 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 		addBtn.setAttr('aria-label', t('modal.new-event'));
 		setIcon(addBtn, 'plus');
 		addBtn.onclick = () => {
+			const actionFolder = folder;
 			const modal = new TimelineAddModal(
 				this.app,
 				this.plugin,
 				'',
 				'',
-				this.currentFolder,
+				actionFolder,
 				(entry) => {
 					void (async () => {
 						try {
-							const newContent = await this.manager.appendEntry(entry, this.currentFolder);
-							await this.renderFromContent(newContent);
+							const newContent = await this.manager.appendEntry(entry, actionFolder);
+							if (!this.isRefreshCurrent(generation, actionFolder)) return;
+							await this.renderFromContent(newContent, actionFolder);
 						} catch (e) { console.error(e); }
 					})();
 				},
@@ -168,7 +215,7 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 			modal.open();
 		};
 
-		header.createDiv({ cls: 'wn-timeline-view-folder', text: this.currentFolder || t('common.root-directory') });
+		header.createDiv({ cls: 'wn-timeline-view-folder', text: folder || t('common.root-directory') });
 
 		// 用传入的 content，或者文件不存在时显示空状态
 		if (content === null) {
@@ -178,9 +225,11 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 			empty.createEl('p', { text: `（${fileName}.md）`, cls: 'wn-timeline-view-hint' });
 			const createBtn = empty.createEl('button', { text: t('common.create-timeline-file'), cls: 'mod-cta timeline-create-btn' });
 			createBtn.onclick = () => {
+				const actionFolder = folder;
 				void (async () => {
 					try {
-						await this.manager.createTimelineFile(this.currentFolder);
+						await this.manager.createTimelineFile(actionFolder);
+						if (!this.isRefreshCurrent(generation, actionFolder)) return;
 						await this.refresh();
 					} catch (e) { console.error(e); }
 				})();
@@ -188,35 +237,44 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 			return;
 		}
 
-		const entries = this.manager.parseEntries(content);
+		const entries = this.manager.parseEntries(content, folder);
 
 		// 类型筛选
 		const typeOptions = this.getTypeFilterOptions(entries);
 		if (typeOptions.length > 0) {
-			const typeRow = header.createDiv({ cls: 'wn-timeline-view-filter-row' });
-			const allBtn = typeRow.createEl('button', { text: t('common.all-types'), cls: 'wn-timeline-filter-btn' });
-			if (this.filterType === 'all') allBtn.addClass('is-active');
-			allBtn.onclick = () => {
-				this.filterType = 'all';
-				this.app.workspace.trigger('timeline-filter-changed', 'all');
-				void this.refresh();
-			};
-
-			typeOptions.forEach(type => {
-				const btn = typeRow.createEl('button', { text: type, cls: 'wn-timeline-filter-btn' });
-				if (this.filterType === type) btn.addClass('is-active');
-				btn.onclick = () => {
-					this.filterType = type;
-					this.app.workspace.trigger('timeline-filter-changed', type);
+			new MultiSelectFilterRow({
+				container: header,
+				cls: 'wn-timeline-view-filter-row wn-timeline-view-type-filter-row',
+				buttonCls: 'wn-timeline-filter-btn',
+				allLabel: t('common.all-types'),
+				options: typeOptions.map(type => ({ value: type, label: type })),
+				selected: this.selectedTypes,
+				onChange: (selected) => {
+					this.selectedTypes = selected;
 					void this.refresh();
-				};
+				}
+			});
+		}
+
+		// 设定多选筛选
+		const loreOptions = this.getLoreFilterOptions(entries);
+		if (loreOptions.length > 0) {
+			new MultiSelectFilterRow({
+				container: header,
+				cls: 'wn-timeline-view-filter-row wn-timeline-view-lore-filter-row',
+				buttonCls: 'wn-timeline-filter-btn',
+				allLabel: t('common.all-lore'),
+				options: loreOptions.map(lore => ({ value: lore, label: lore })),
+				selected: this.selectedLores,
+				onChange: (selected) => {
+					this.selectedLores = selected;
+					void this.refresh();
+				}
 			});
 		}
 
 		// 筛选后渲染
-		const filtered = this.filterType === 'all'
-			? entries
-			: entries.filter(e => e.type === this.filterType);
+		const filtered = filterTimelineEntries(entries, this.selectedTypes, this.selectedLores);
 
 		if (filtered.length === 0) {
 			container.createDiv({ cls: 'wn-timeline-view-empty' }).createEl('p', { text: t('common.no-matching-entries') });
@@ -233,14 +291,16 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 			const originalIndex = entries.indexOf(entry);
 			const isLast = displayIndex === displayEntries.length - 1;
 			if (this.editingIndex === originalIndex) {
-				this.renderEditForm(timeline, entry, originalIndex, entries);
+				this.renderEditForm(timeline, entry, originalIndex, entries, folder);
 			} else {
-				this.renderEntry(timeline, entry, originalIndex, entries, isLast);
+				this.renderEntry(timeline, entry, originalIndex, entries, folder, isLast);
 			}
 		});
 	}
 
-	private renderEntry(container: HTMLElement, entry: TimelineEntry, index: number, allEntries: TimelineEntry[], isLast?: boolean) {
+	private renderEntry(container: HTMLElement, entry: TimelineEntry, index: number, allEntries: TimelineEntry[], folder: string, isLast?: boolean) {
+		const generation = this.refreshGeneration;
+		const ownerWindow = this.containerEl.ownerDocument?.defaultView ?? null;
 		const item = container.createDiv({ cls: 'wn-timeline-item' });
 		if (this.isDescending) {
 			item.addClass('is-descending');
@@ -253,7 +313,7 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 			if (!e.clientX && !e.clientY) return; // 拖拽结束瞬间可能为 0
 			const pointerX = e.clientX;
 			const pointerY = e.clientY;
-			const target = activeDocument.elementFromPoint(pointerX, pointerY) as HTMLElement;
+			const target = this.containerEl.ownerDocument?.elementFromPoint(pointerX, pointerY) as HTMLElement | null;
 			if (!target) return;
 			const targetItem = target.closest('.wn-timeline-item') as HTMLElement;
 
@@ -275,7 +335,8 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 				targetItem.removeClass('wn-timeline-drag-over-top');
 				targetItem.addClass('wn-timeline-drag-over-bottom');
 			}
-		});
+		}, ownerWindow);
+		this.dragFrameCleanups.add(onDrag.cancel);
 
 		item.addEventListener('dragstart', (e) => {
 			if (this.isDescending) {
@@ -283,13 +344,22 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 				return;
 			}
 			e.dataTransfer?.setData('text/plain', String(index));
-			window.setTimeout(() => item.addClass('wn-timeline-dragging'), 0);
+			this.cancelDragTimeout();
+			if (!ownerWindow) return;
+			const task = { win: ownerWindow, id: 0 };
+			this.dragTimeout = task;
+			task.id = ownerWindow.setTimeout(() => {
+				if (this.dragTimeout !== task || !this.isRefreshCurrent(generation, folder)) return;
+				this.dragTimeout = null;
+				item.addClass('wn-timeline-dragging');
+			}, 0);
 		});
 
 		item.addEventListener('drag', onDrag);
 
 		item.addEventListener('dragend', () => {
 			onDrag.cancel();
+			this.cancelDragTimeout();
 			item.removeClass('wn-timeline-dragging');
 			container.querySelectorAll('.wn-timeline-drag-over-top, .wn-timeline-drag-over-bottom').forEach(el => {
 				el.removeClass('wn-timeline-drag-over-top');
@@ -320,10 +390,24 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 			let toIndex = e.clientY < midY ? index : index + 1;
 			if (fromIndex < toIndex) toIndex -= 1;
 			if (fromIndex !== -1 && fromIndex !== toIndex) {
+				const actionFolder = folder;
 				void (async () => {
 					try {
-						const newContent = await this.manager.moveEntry(fromIndex, toIndex, this.currentFolder);
-						await this.renderFromContent(newContent || null);
+						const fromTarget = allEntries[fromIndex];
+						const originalEntry: TimelineEntry | undefined = fromTarget ? {
+							...fromTarget,
+							lores: fromTarget.lores ? [...fromTarget.lores] : undefined,
+							items: fromTarget.items ? fromTarget.items.map(it => ({ ...it })) : undefined
+						} : undefined;
+						const toTarget = allEntries[toIndex];
+						const targetEntry: TimelineEntry | undefined = toTarget ? {
+							...toTarget,
+							lores: toTarget.lores ? [...toTarget.lores] : undefined,
+							items: toTarget.items ? toTarget.items.map(it => ({ ...it })) : undefined
+						} : undefined;
+						const newContent = await this.manager.moveEntry(fromIndex, toIndex, actionFolder, originalEntry, targetEntry);
+						if (!this.isRefreshCurrent(generation, actionFolder)) return;
+						await this.renderFromContent(newContent || null, actionFolder);
 					} catch (e) {
 						console.error('[TimelineView] 移动记录失败:', e);
 					}
@@ -352,33 +436,28 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 		timeEl.title = t('common.jump-to-entry');
 		timeEl.onclick = async (e) => {
 			e.stopPropagation();
-			const timelineFile = this.manager.getTimelineFile(this.currentFolder);
+			const timelineFile = this.manager.getTimelineFile(folder);
 			if (!timelineFile) {
 				new Notice(t('common.file-not-found', { name: this.getWatchFileName() }));
 				return;
 			}
-			const fileCache = this.app.metadataCache.getFileCache(timelineFile);
-			let fallbackLine: number | undefined;
-			if (fileCache?.headings) {
-				for (const h of fileCache.headings) {
-					if (h.heading.trim() === entry.time.trim()) {
-						fallbackLine = h.position.start.line;
-						break;
-					}
-				}
-			}
+			const fileContent = await this.app.vault.cachedRead(timelineFile);
+			if (this.isViewClosed) return;
+			const matchStartGlobal = this.manager.findEntryHeadingOffset(fileContent, index, folder);
+			const fallbackLine = matchStartGlobal === undefined ? undefined : fileContent.slice(0, matchStartGlobal).split('\n').length - 1;
 			await smartLocateAndHighlight(
 				this.app,
 				timelineFile,
 				[`## ${entry.time}`, `# ${entry.time}`, entry.time],
-				{ sourceLeaf: this.leaf, splitIfNew: true, fallbackLine }
+				{ sourceLeaf: this.leaf, splitIfNew: true, fallbackLine, matchStartGlobal }
 			);
 		};
 
 		// 列表项（描述 + 章节链接）
-		const itemsToRender = entry.items && entry.items.length > 0
+		const rawItems: TimelineItem[] = entry.items && entry.items.length > 0
 			? entry.items
-			: [{ description: entry.description, chapter: entry.chapter }];
+			: [{ description: entry.description, chapter: entry.chapter, important: entry.important }];
+		const itemsToRender = rawItems;
 
 		for (const it of itemsToRender) {
 			if (!it.description && !it.chapter) continue;
@@ -396,9 +475,9 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 				});
 			}
 
-			// 支持多章节：将逗号分隔的章节显示为多个链接
+			// 按完整章节引用显示多个链接，保留名称中的逗号
 			if (it.chapter) {
-				const chapters = it.chapter.split(/[,，]/).map(c => c.trim()).filter(Boolean);
+				const chapters = parseTimelineChapterList(it.chapter);
 				const linksContainer = itemEl.createDiv({ cls: 'wn-timeline-chapter-links' });
 
 				chapters.forEach((chapterName, index) => {
@@ -409,15 +488,16 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 					link.onclick = () => {
 						void (async () => {
 							try {
-								const timelineFile = this.manager.getTimelineFile(this.currentFolder);
+								const timelineFile = this.manager.getTimelineFile(folder);
 								const sourcePath = timelineFile?.path || '';
 								const file = ChapterSorter.resolveChapterFile(
 									this.app,
 									this.plugin,
-									this.currentFolder,
+									folder,
 									chapterName,
 									{ sourcePath }
 								);
+								if (this.isViewClosed) return;
 								if (file) {
 									// 优先使用 origin 提供精确高亮，否则降级使用 description
 									const searchText = it.origin || it.description || '';
@@ -438,8 +518,10 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 
 		// 底部信息行（类型标签）
 		const footer = content.createDiv({ cls: 'wn-timeline-footer' });
-		if (entry.type) {
-			footer.createSpan({ text: entry.type, cls: 'wn-timeline-type-tag' });
+		if (entry.type) footer.createSpan({ text: entry.type, cls: 'wn-timeline-type-tag' });
+		if (entry.lores && entry.lores.length > 0) {
+			const loreContainer = footer.createSpan({ cls: 'wn-timeline-view-lore-badges' });
+			renderLoreBadges(loreContainer, entry.lores, folder, this.plugin, true, 0);
 		}
 
 		// 操作按钮（悬停显示）
@@ -453,230 +535,56 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 
 		const deleteBtn = actions.createEl('button', { text: t('common.delete'), cls: 'wn-timeline-action-btn timeline-delete-btn' });
 		deleteBtn.onclick = () => {
+			const actionFolder = folder;
 			void (async () => {
 				try {
-					const newContent = await this.manager.deleteEntry(index, this.currentFolder);
-					await this.renderFromContent(newContent || null);
+					const target = allEntries[index] ? allEntries[index] : entry;
+					const originalEntry: TimelineEntry = {
+						...target,
+						lores: target.lores ? [...target.lores] : undefined,
+						items: target.items ? target.items.map(it => ({ ...it })) : undefined
+					};
+					const newContent = await this.manager.deleteEntry(index, actionFolder, originalEntry);
+					if (!this.isRefreshCurrent(generation, actionFolder)) return;
+					await this.renderFromContent(newContent || null, actionFolder);
 				} catch (e) { console.error(e); }
 			})();
 		};
 	}
 
-	private renderEditForm(container: HTMLElement, entry: TimelineEntry, index: number, allEntries: TimelineEntry[]) {
-		const form = container.createDiv({ cls: 'wn-timeline-edit-form' });
-
-		// 时间点
-		form.createEl('label', { text: t('modal.time-point'), cls: 'wn-timeline-form-label' });
-		const timeInput = form.createEl('input', { type: 'text', cls: 'wn-timeline-form-input' });
-		timeInput.value = entry.time;
-		timeInput.placeholder = t('modal.time-point-desc');
-
-		// 事件列表标题
-		form.createEl('label', { text: t('modal.event-list'), cls: 'wn-timeline-form-label' });
-		form.createDiv({ cls: 'wn-timeline-form-hint', text: t('modal.event-list-hint') })
-
-
-		// 事件列表容器
-		const eventsContainer = form.createDiv();
-		eventsContainer.setCssProps({ marginBottom: '12px' });
-		const targetFiles = ChapterSorter.getAllChapters(this.app, this.plugin, this.currentFolder);
-		const chapterOptions = targetFiles.map(file => {
-			const value = ChapterSorter.generateChapterLinktext(
-				this.app,
-				this.plugin,
-				file,
-				this.currentFolder,
-				{ eligibleChapters: targetFiles }
-			);
-			const volume = getFileVolumePath(file, this.currentFolder);
-			return { file, value, label: volume ? `${file.basename} (${volume})` : file.basename };
-		});
-
-		// 获取已有的事件列表
-		const existingItems = entry.items && entry.items.length > 0 ? entry.items : [{ description: entry.description, chapter: entry.chapter }];
-
-		// 创建单个事件编辑块
-		const createEventBlock = (item: { description: string; chapter: string } = { description: '', chapter: '' }) => {
-			const eventBlock = eventsContainer.createDiv({ cls: 'wn-timeline-event-block' });
-			eventBlock.addClass('webnovel-modal-event-block');
-			// 事件描述
-			eventBlock.createEl('label', { text: t('modal.event-desc-label'), cls: 'wn-timeline-form-label' });
-			const descInput = eventBlock.createEl('textarea', { cls: 'wn-timeline-form-textarea' });
-			descInput.value = item.description;
-			descInput.placeholder = t('modal.event-desc-placeholder');
-			descInput.addClass('webnovel-tl-desc-input-edit');
-			// 关联章节
-			eventBlock.createEl('label', { text: t('modal.related-chapters'), cls: 'wn-timeline-form-label' });
-			const chapterListContainer = eventBlock.createDiv();
-			chapterListContainer.setCssProps({ marginBottom: '8px' });
-			// 解析已有的章节
-			const existingChapters = item.chapter ? item.chapter.split(/[,，]/).map(c => c.trim()).filter(Boolean) : [];
-
-			// 创建章节选择行
-			const createChapterRow = (initialValue: string = '') => {
-				const row = chapterListContainer.createDiv();
-				row.addClass('webnovel-tl-chapter-row-sm');
-				const select = row.createEl('select', { cls: 'wn-timeline-form-input' });
-				select.setCssProps({ flex: '1' });
-				select.createEl('option', { value: '', text: t('modal.select-chapter') });
-				const initialFile = initialValue
-					? ChapterSorter.resolveChapterFile(this.app, this.plugin, this.currentFolder, initialValue, { eligibleChapters: targetFiles })
-					: null;
-				chapterOptions.forEach(chapter => {
-					const option = select.createEl('option', { value: chapter.value, text: chapter.label });
-					if (chapter.value === initialValue || initialFile?.path === chapter.file.path) option.selected = true;
-				});
-
-				const removeBtn = row.createEl('button', { text: '−' });
-				removeBtn.addClass('webnovel-tl-remove-btn-sm');
-				removeBtn.onclick = () => {
-					row.remove();
-					if (chapterListContainer.children.length === 1) createChapterRow();
-				};
-
-				return { row, select };
-			};
-
-			// 初始化章节行
-			if (existingChapters.length > 0) {
-				existingChapters.forEach(chapter => createChapterRow(chapter));
-			} else {
-				createChapterRow();
-			}
-
-			// 添加章节按钮
-			const addChapterBtn = chapterListContainer.createEl('button', { text: t('modal.add-chapter') });
-			addChapterBtn.addClass('webnovel-tl-add-btn-sm');
-			addChapterBtn.onclick = () => {
-				const { row } = createChapterRow();
-				chapterListContainer.insertBefore(row, addChapterBtn);
-			};
-
-			// 删除事件按钮
-			const deleteEventBtn = eventBlock.createEl('button', { text: t('modal.delete-this-event') });
-			deleteEventBtn.addClass('webnovel-tl-delete-event-btn');
-			deleteEventBtn.onclick = () => {
-				eventBlock.remove();
-				// 至少保留一个事件块
-				if (eventsContainer.querySelectorAll('.webnovel-modal-event-block').length === 0) {
-					createEventBlock();
-				}
-			};
-
-			return { eventBlock, descInput, chapterListContainer };
+	private renderEditForm(container: HTMLElement, entry: TimelineEntry, index: number, allEntries: TimelineEntry[], folder: string) {
+		const generation = this.refreshGeneration;
+		const originalEntrySnapshot: TimelineEntry = {
+			...entry,
+			lores: entry.lores ? [...entry.lores] : undefined,
+			items: entry.items ? entry.items.map(it => ({ ...it })) : undefined
 		};
-
-		// 初始化：为每个已有事件创建编辑块
-		existingItems.forEach(item => createEventBlock(item));
-
-		// 添加事件按钮
-		const addEventBtn = eventsContainer.createEl('button', { text: t('modal.add-event') });
-		addEventBtn.addClass('webnovel-tl-add-event-btn');
-		addEventBtn.onclick = () => {
-			const { eventBlock } = createEventBlock();
-			eventsContainer.insertBefore(eventBlock, addEventBtn);
-		};
-
-		// 类型
-		form.createEl('label', { text: t('modal.type-optional'), cls: 'wn-timeline-form-label' });
-		const typeSelect = form.createEl('select', { cls: 'wn-timeline-form-input' });
-
-		typeSelect.createEl('option', { value: '', text: t('modal.select-type') });
-		// 合并全局默认类型 + 文件已有类型
-		const editTypeOptions = this.getTypeFilterOptions(allEntries);
-		editTypeOptions.forEach((type: string) => {
-			const option = typeSelect.createEl('option', { value: type, text: type });
-			if (type === entry.type) option.selected = true;
-		});
-		typeSelect.createEl('option', { value: '__custom__', text: t('modal.custom-type') });
-
-		const customInput = form.createEl('input', { type: 'text', cls: 'wn-timeline-form-input' });
-		customInput.placeholder = t('modal.custom-type-placeholder');
-		customInput.addClass('wn-timeline-custom-type-input');
-		customInput.hidden = true;
-		if (entry.type && !editTypeOptions.includes(entry.type)) {
-			typeSelect.value = '__custom__';
-			customInput.value = entry.type;
-			customInput.hidden = false;
-		}
-
-		typeSelect.addEventListener('change', () => {
-			if (typeSelect.value === '__custom__') {
-				customInput.hidden = false;
-				customInput.focus();
-			} else {
-				customInput.hidden = true;
+		const actionFolder = folder;
+		const component = new TimelineFormComponent({
+			container,
+			app: this.app,
+			context: this.plugin,
+			folderPath: actionFolder,
+			initialEntry: entry,
+			typeOptions: this.getTypeFilterOptions(allEntries),
+			submitText: t('common.save'),
+			onCancel: () => {
+				if (this.isViewClosed) return;
+				this.editingIndex = -1;
+				void this.refresh();
+			},
+			onSubmit: (updated: TimelineEntry) => {
+				void (async () => {
+					try {
+						const newContent = await this.manager.updateEntry(index, updated, actionFolder, originalEntrySnapshot);
+						if (!this.isRefreshCurrent(generation, actionFolder)) return;
+						this.editingIndex = -1;
+						await this.renderFromContent(newContent, actionFolder);
+					} catch (e) { console.error(e); }
+				})();
 			}
 		});
-
-		// 按钮
-		const btnRow = form.createDiv({ cls: 'wn-timeline-form-btns' });
-		const cancelBtn = btnRow.createEl('button', { text: t('common.cancel'), cls: 'wn-timeline-action-btn' });
-		cancelBtn.onclick = () => {
-			this.editingIndex = -1;
-			void this.refresh();
-		};
-		const saveBtn = btnRow.createEl('button', { text: t('common.save'), cls: 'wn-timeline-action-btn mod-cta' });
-		saveBtn.onclick = () => {
-			void (async () => {
-				try {
-					// 收集所有事件
-					const items: { description: string; chapter: string }[] = [];
-					const eventBlocks = eventsContainer.querySelectorAll('.webnovel-modal-event-block');
-
-					eventBlocks.forEach((block) => {
-						const htmlBlock = block as HTMLElement;
-						const descInput = htmlBlock.querySelector('textarea') as HTMLTextAreaElement;
-						const description = descInput.value.trim();
-
-						// 收集该事件的所有章节
-						const chapters: string[] = [];
-						const selects = htmlBlock.querySelectorAll('select');
-						selects.forEach((select: HTMLSelectElement) => {
-							const value = select.value.trim();
-							if (value) chapters.push(value);
-						});
-						const chapter = [...new Set(chapters)].join(', '); // 去重
-
-						// 只添加有描述或有章节的事件
-						if (description || chapter) {
-							items.push({ description, chapter });
-						}
-					});
-
-					// 如果没有任何事件，至少保留一个空事件
-					if (items.length === 0) {
-						items.push({ description: '', chapter: '' });
-					}
-
-					// 获取类型值
-					let typeValue = typeSelect.value;
-					if (typeValue === '__custom__') {
-						typeValue = customInput.value.trim();
-					}
-					const updated: TimelineEntry = {
-						time: timeInput.value.trim(),
-						description: items.map(it => it.description).filter(Boolean).join('\n'),
-						chapter: items.map(it => it.chapter).filter(Boolean).join(', '),
-						type: typeValue,
-						rawBlock: entry.rawBlock,
-						items: items,
-					};
-
-					if (!updated.time) {
-						new Notice(t('modal.please-fill-time-point'));
-						timeInput.focus();
-						return;
-					}
-
-					const newContent = await this.manager.updateEntry(index, updated, this.currentFolder);
-					this.editingIndex = -1;
-					await this.renderFromContent(newContent);
-				} catch (e) { console.error(e); }
-			})();
-		};
-
-		window.setTimeout(() => timeInput.focus(), 50);
+		component.render();
 	}
 
 	// ─── 文件操作 ───────────────────────────────────────

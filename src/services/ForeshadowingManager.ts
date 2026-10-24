@@ -15,10 +15,6 @@ import { ChapterSorter } from './ChapterSorter';
  * 负责伏笔文件的读写、格式化、状态更新
  */
 export class ForeshadowingManager {
-	/** 正则表达式缓存，避免重复编译（最多缓存 100 个） */
-	private static readonly entryPatternCache = new Map<string, RegExp>();
-	private static readonly MAX_CACHE_SIZE = 100;
-	
 	/** 串行写入器：确保对伏笔文件的读改写操作是原子的 [M-E4] */
 	private writer = new SerializedWriter();
 
@@ -273,36 +269,6 @@ export class ForeshadowingManager {
 		return { sourceFile, createdAt, contentPreview, description };
 	}
 
-	/**
-	 * 获取缓存的条目匹配正则表达式
-	 * @param sourceFile 来源文件名
-	 * @param createdAt 创建时间
-	 * @param status 要匹配的状态（如 "未回收|已废弃"）
-	 */
-	private getEntryPattern(sourceFile: string, createdAt: string, status: string): RegExp {
-		const key = `${sourceFile}:${createdAt}:${status}`;
-		
-		if (!ForeshadowingManager.entryPatternCache.has(key)) {
-			// LRU 缓存：超过限制时删除最早的条目
-			if (ForeshadowingManager.entryPatternCache.size >= ForeshadowingManager.MAX_CACHE_SIZE) {
-				const firstKey = Array.from(ForeshadowingManager.entryPatternCache.keys())[0];
-				if (firstKey !== undefined) {
-					ForeshadowingManager.entryPatternCache.delete(firstKey);
-				}
-			}
-			
-			// 支持新旧格式的定位，捕获整个条目的前半部分作为 before
-			const pattern = new RegExp(
-				`((?:## \\[\\[${escapeRegex(sourceFile)}\\]\\](?:\\s*-\\s*${escapeRegex(createdAt)})?|## .+?\\n(?:(?!## ).*\\n)*?> \\[\\[${escapeRegex(sourceFile)}\\]\\](?:\\s*-\\s*${escapeRegex(createdAt)})?)(?:(?!\\n(?:---|## ))[\\s\\S])*?)(\\*\\*(?:状态|狀態|Status)\\*\\*：)(${status})`,
-				'm'
-			);
-			
-			ForeshadowingManager.entryPatternCache.set(key, pattern);
-		}
-		
-		return ForeshadowingManager.entryPatternCache.get(key)!;
-	}
-
 	async markAsPartiallyRecovered(
 		targetFile: TFile,
 		description: string,
@@ -516,6 +482,24 @@ export class ForeshadowingManager {
 		return [...new Set(entries.flatMap(e => e.tags))];
 	}
 
+	async getExistingDescriptions(sourceFile: TFile): Promise<string[]> {
+		const folder = findBookRoot(this.app, this.plugin, sourceFile) || '';
+		const foreshadowFile = this.findForeshadowingFile(folder);
+		if (!foreshadowFile) return [];
+		const content = await this.app.vault.cachedRead(foreshadowFile);
+		const entries = this.parseEntries(content);
+		const descriptions: string[] = [];
+		const seen = new Set<string>();
+		for (const entry of entries) {
+			const desc = typeof entry.description === 'string' ? entry.description.trim() : '';
+			if (desc && !seen.has(desc)) {
+				seen.add(desc);
+				descriptions.push(desc);
+			}
+		}
+		return descriptions;
+	}
+
 	async openForeshadowingFile(targetFile: TFile): Promise<void> {
 		await this.app.workspace.getLeaf('tab').openFile(targetFile);
 	}
@@ -555,6 +539,10 @@ export class ForeshadowingManager {
 		const entries = this.parseEntries(content);
 		const allChapters = ChapterSorter.getAllChapters(this.app, this.plugin, folderPath);
 		const eligibleChapters = allChapters.length > 0 ? allChapters : files;
+		const referenceIndex = ChapterSorter.createReferenceIndex(this.app, this.plugin, folderPath, {
+			eligibleChapters,
+			sourcePath: fFile.path
+		});
 
 		for (const entry of entries) {
 			// 提取所有来源（可能跨多个章节）
@@ -583,13 +571,7 @@ export class ForeshadowingManager {
 
 			for (const target of targets) {
 				if (!target) continue;
-				const resolvedFile = ChapterSorter.resolveChapterFile(
-					this.app,
-					this.plugin,
-					folderPath,
-					target,
-					{ eligibleChapters, sourcePath: fFile.path }
-				);
+				const resolvedFile = referenceIndex.resolve(target);
 				if (resolvedFile) {
 					const list = map.get(resolvedFile.path) || [];
 					if (!list.includes(entry)) {

@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TimelineBoardRenderer, type TimelineBoardOptions, type TimelineBoardPlugin } from '../src/ui/components/TimelineBoardRenderer';
+import { TimelineManager, type TimelineEntry } from '../src/services/TimelineManager';
 import { CorkboardGridRenderer } from '../src/ui/components/CorkboardGridRenderer';
 import { ChapterSorter } from '../src/services/ChapterSorter';
-import { setIcon, type App, type TFile } from 'obsidian';
+import { setIcon, type App, type Component, type TFile } from 'obsidian';
 
 const { MockFile } = vi.hoisted(() => {
 	class HoistedMockFile {
@@ -33,7 +34,9 @@ const mockOwnerWindow = {
 	getSelection: vi.fn(() => ({
 		removeAllRanges: vi.fn(),
 		addRange: vi.fn()
-	}))
+	})),
+	createSvg: vi.fn(() => new MockElement()),
+	createFragment: vi.fn(() => new MockElement())
 };
 
 class MockElement {
@@ -76,6 +79,17 @@ class MockElement {
 	});
 	setSelectionRange = vi.fn();
 	hide = vi.fn();
+	show = vi.fn();
+
+	remove() {
+		if (this.parentElement) {
+			const index = this.parentElement.children.indexOf(this);
+			if (index >= 0) {
+				this.parentElement.children.splice(index, 1);
+			}
+			this.parentElement = null;
+		}
+	}
 
 	setCssStyles(styles: Record<string, string>) {
 		if (styles) Object.assign(this.style, styles);
@@ -178,6 +192,7 @@ class MockElement {
 
 	setAttr(key: string, val: string) { this.attributes.set(key, val); }
 	setAttribute(key: string, val: string) { this.attributes.set(key, val); }
+	removeAttribute(key: string) { this.attributes.delete(key); }
 	getAttr(key: string) { return this.attributes.get(key) ?? null; }
 	getAttribute(key: string) { return this.attributes.get(key) ?? null; }
 
@@ -192,25 +207,40 @@ class MockElement {
 		for (const fn of arr) fn(e);
 	}
 
+	removeEventListener(event: string, fn: (e?: unknown) => void) {
+		const arr = this.listeners.get(event);
+		if (arr) {
+			this.listeners.set(event, arr.filter(l => l !== fn));
+		}
+	}
+
 	matches(_sel: string): boolean {
 		return false;
 	}
 
 	querySelectorAll(sel: string): MockElement[] {
 		const results: MockElement[] = [];
-		const match = (node: MockElement): boolean => {
-			if (sel.startsWith('.')) {
-				const classes = sel.slice(1).split('.');
+		const matchPart = (node: MockElement, part: string): boolean => {
+			const s = part.trim();
+			if (!s) return false;
+			if (s.startsWith('.')) {
+				const classes = s.slice(1).split('.');
 				return classes.every(c => node.hasClass(c));
 			}
-			if (sel.startsWith('[')) {
-				const attrMatches = [...sel.matchAll(/\[([^\]=]+)(?:="([^"]*)")?\]/g)];
+			if (s.startsWith('[')) {
+				const attrMatches = [...s.matchAll(/\[([^\]=]+)(?:="([^"]*)")?\]/g)];
 				return attrMatches.every(([, attr, val]) => {
 					if (val !== undefined) return node.getAttr(attr) === val;
 					return node.attributes.has(attr);
 				});
 			}
 			return false;
+		};
+		const match = (node: MockElement): boolean => {
+			if (sel.includes(',')) {
+				return sel.split(',').some(p => matchPart(node, p));
+			}
+			return matchPart(node, sel);
 		};
 		const collect = (node: MockElement) => {
 			for (const c of node.children) {
@@ -230,6 +260,8 @@ class MockElement {
 	mockIsPhone = false;
 	get ownerDocument() {
 		return {
+			createElementNS: (_ns: string, tag: string) => new MockElement(tag),
+			createDocumentFragment: () => new MockElement('fragment'),
 			defaultView: mockOwnerWindow,
 			createRange: () => ({
 				selectNodeContents: vi.fn(),
@@ -250,6 +282,8 @@ vi.mock('obsidian', () => ({
 	setIcon: vi.fn((el: unknown, iconId: string) => {
 		(el as MockElement)?.setAttr?.('data-icon', iconId);
 	}),
+	setTooltip: vi.fn(),
+	Platform: { isMobile: false },
 	Notice: vi.fn(),
 	Modal: class {
 		contentEl = new MockElement();
@@ -262,13 +296,22 @@ vi.mock('obsidian', () => ({
 			(this as unknown as { onClose?: () => void }).onClose?.();
 		}
 	},
+	Component: class {
+		load = vi.fn();
+		unload = vi.fn();
+		register = vi.fn();
+		registerDomEvent = vi.fn();
+		addChild = vi.fn();
+		removeChild = vi.fn();
+	},
 	TFile: MockFile,
 	TFolder: class {},
 	normalizePath: (path: string) => path ? path.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^\.\//, '') : ''
 }));
 
 vi.mock('../src/i18n', () => ({
-	t: (key: string) => key
+	t: (key: string) => key,
+	getLocale: () => 'zh-CN'
 }));
 
 vi.mock('../src/ui/components/CorkboardGridRenderer', () => ({
@@ -313,6 +356,15 @@ describe('TimelineBoardRenderer', () => {
 				updateEntry: vi.fn(),
 				getTimelineFilePath: vi.fn(),
 				appendEntry: vi.fn()
+			},
+			characterManager: {
+				getCharacterFile: vi.fn().mockReturnValue(null),
+				findLoreFolder: vi.fn().mockReturnValue(null),
+				createLoreEntry: vi.fn(),
+				getLoreContent: vi.fn(),
+				updateLoreContent: vi.fn(),
+				getCharactersForBook: vi.fn().mockReturnValue([]),
+				getLoreEntriesInFileOrder: vi.fn().mockReturnValue([])
 			}
 		} as unknown as TimelineBoardPlugin;
 
@@ -358,7 +410,7 @@ describe('TimelineBoardRenderer', () => {
 			files: [v2c1, v1c2, v1c1],
 			foreshadowingMap: new Map(),
 			currentBookPath: 'NovelA',
-			currentTimelineFilter: 'all',
+			currentTimelineFilter: [],
 			onSaveStateChange: vi.fn(),
 			reloadBoard: vi.fn(),
 			getChapterEvents: vi.fn().mockReturnValue([]),
@@ -424,7 +476,7 @@ describe('TimelineBoardRenderer', () => {
 			files: [v1c1, v1c2, v2c1],
 			foreshadowingMap: new Map(),
 			currentBookPath: 'NovelA',
-			currentTimelineFilter: 'all',
+			currentTimelineFilter: [],
 			onSaveStateChange: vi.fn(),
 			reloadBoard: vi.fn(),
 			getChapterEvents: vi.fn().mockReturnValue([]),
@@ -461,7 +513,7 @@ describe('TimelineBoardRenderer', () => {
 			files: [v1c1],
 			foreshadowingMap: new Map(),
 			currentBookPath: 'NovelA',
-			currentTimelineFilter: 'all',
+			currentTimelineFilter: [],
 			onSaveStateChange: vi.fn(),
 			reloadBoard: vi.fn(),
 			getChapterEvents: vi.fn().mockReturnValue([]),
@@ -557,7 +609,7 @@ describe('TimelineBoardRenderer', () => {
 			files: [v1c1],
 			foreshadowingMap: new Map(),
 			currentBookPath: 'NovelA',
-			currentTimelineFilter: 'all',
+			currentTimelineFilter: [],
 			onSaveStateChange: vi.fn(),
 			reloadBoard: vi.fn(),
 			getChapterEvents: vi.fn().mockReturnValue([]),
@@ -585,7 +637,7 @@ describe('TimelineBoardRenderer', () => {
 			files: [v1c1],
 			foreshadowingMap: new Map(),
 			currentBookPath: 'NovelA',
-			currentTimelineFilter: 'all',
+			currentTimelineFilter: [],
 			onSaveStateChange: vi.fn(),
 			reloadBoard: vi.fn(),
 			getChapterEvents: vi.fn().mockReturnValue([]),
@@ -611,7 +663,7 @@ describe('TimelineBoardRenderer', () => {
 			files: [v1c1],
 			foreshadowingMap: new Map(),
 			currentBookPath: 'NovelA',
-			currentTimelineFilter: 'all',
+			currentTimelineFilter: [],
 			onSaveStateChange: vi.fn(),
 			reloadBoard: vi.fn(),
 			getChapterEvents: vi.fn().mockReturnValue([]),
@@ -642,7 +694,7 @@ describe('TimelineBoardRenderer', () => {
 				timelineManager: {
 					...mockPlugin.timelineManager,
 					loadEntries: vi.fn().mockResolvedValue([
-						{ time: '第一年', description: '初始事件描述', items: [{ description: '初始事件描述', chapter: '' }] }
+						{ time: '第一年', type: '主线', description: '初始事件描述', items: [{ description: '初始事件描述', chapter: '' }] }
 					])
 				}
 			},
@@ -650,7 +702,7 @@ describe('TimelineBoardRenderer', () => {
 			files: [],
 			foreshadowingMap: new Map(),
 			currentBookPath: 'NovelA',
-			currentTimelineFilter: 'all',
+			currentTimelineFilter: [],
 			onSaveStateChange: vi.fn(),
 			reloadBoard: vi.fn(),
 			getChapterEvents: vi.fn().mockReturnValue([])
@@ -691,7 +743,7 @@ describe('TimelineBoardRenderer', () => {
 				timelineManager: {
 					...mockPlugin.timelineManager,
 					loadEntries: vi.fn().mockResolvedValue([
-						{ time: '第一年', description: '初始事件描述', items: [{ description: '初始事件描述', chapter: '' }] }
+						{ time: '第一年', type: '主线', description: '初始事件描述', items: [{ description: '初始事件描述', chapter: '' }] }
 					]),
 					updateEntry: updateEntrySpy
 				}
@@ -700,7 +752,7 @@ describe('TimelineBoardRenderer', () => {
 			files: [],
 			foreshadowingMap: new Map(),
 			currentBookPath: 'NovelA',
-			currentTimelineFilter: 'all',
+			currentTimelineFilter: [],
 			onSaveStateChange: vi.fn(),
 			reloadBoard: reloadBoardSpy,
 			getChapterEvents: vi.fn().mockReturnValue([])
@@ -766,12 +818,14 @@ describe('TimelineBoardRenderer', () => {
 		expect(updateEntrySpy).toHaveBeenCalledWith(
 			0,
 			expect.objectContaining({
+				type: '主线',
 				items: [
 					{ description: '初始事件描述', chapter: '' },
 					{ description: '新添加的子事件描述', chapter: '' }
 				]
 			}),
-			'NovelA'
+			'NovelA',
+			expect.anything()
 		);
 		expect(reloadBoardSpy).toHaveBeenCalled();
 	});
@@ -792,7 +846,7 @@ describe('TimelineBoardRenderer', () => {
 			files: [],
 			foreshadowingMap: new Map(),
 			currentBookPath: 'NovelA',
-			currentTimelineFilter: 'all',
+			currentTimelineFilter: [],
 			onSaveStateChange: vi.fn(),
 			reloadBoard: vi.fn(),
 			getChapterEvents: vi.fn().mockReturnValue([])
@@ -836,7 +890,7 @@ describe('TimelineBoardRenderer', () => {
 			files: [],
 			foreshadowingMap: new Map(),
 			currentBookPath: 'NovelA',
-			currentTimelineFilter: 'all',
+			currentTimelineFilter: [],
 			onSaveStateChange: onSaveStateChangeSpy,
 			reloadBoard: reloadBoardSpy,
 			getChapterEvents: vi.fn().mockReturnValue([])
@@ -877,7 +931,8 @@ describe('TimelineBoardRenderer', () => {
 			expect.objectContaining({
 				items: [{ description: multiLineDesc + '\n第四行新发展', chapter: '' }]
 			}),
-			'NovelA'
+			'NovelA',
+			expect.anything()
 		);
 		expect(reloadBoardSpy).toHaveBeenCalled();
 	});
@@ -898,7 +953,7 @@ describe('TimelineBoardRenderer', () => {
 			files: [],
 			foreshadowingMap: new Map(),
 			currentBookPath: 'NovelA',
-			currentTimelineFilter: 'all',
+			currentTimelineFilter: [],
 			onSaveStateChange: vi.fn(),
 			reloadBoard: vi.fn(),
 			getChapterEvents: vi.fn().mockReturnValue([])
@@ -942,7 +997,7 @@ describe('TimelineBoardRenderer', () => {
 			files: [],
 			foreshadowingMap: new Map(),
 			currentBookPath: 'NovelA',
-			currentTimelineFilter: 'all',
+			currentTimelineFilter: [],
 			onSaveStateChange: vi.fn(),
 			reloadBoard: vi.fn(),
 			getChapterEvents: vi.fn().mockReturnValue([])
@@ -990,7 +1045,7 @@ describe('TimelineBoardRenderer', () => {
 			files: [],
 			foreshadowingMap: new Map(),
 			currentBookPath: 'NovelA',
-			currentTimelineFilter: 'all',
+			currentTimelineFilter: [],
 			onSaveStateChange: vi.fn(),
 			reloadBoard: vi.fn(),
 			getChapterEvents: vi.fn().mockReturnValue([])
@@ -1045,7 +1100,7 @@ describe('TimelineBoardRenderer', () => {
 			files: [v1c1, v1c2, v2c1],
 			foreshadowingMap: new Map(),
 			currentBookPath: 'NovelA',
-			currentTimelineFilter: 'all',
+			currentTimelineFilter: [],
 			onSaveStateChange: vi.fn(),
 			reloadBoard: vi.fn(),
 			getChapterEvents: vi.fn().mockReturnValue([])
@@ -1063,6 +1118,44 @@ describe('TimelineBoardRenderer', () => {
 		);
 	});
 
+	it('filters by node-level lore while preserving all sibling sub-events and indexes', async () => {
+		mockPlugin.timelineManager.loadEntries = vi.fn().mockResolvedValue([{
+			time: '第一天',
+			description: '甲事件\n乙事件',
+			chapter: '',
+			rawBlock: '',
+			lores: ['乙'],
+			items: [
+				{ description: '甲事件', chapter: '', type: '主线' },
+				{ description: '乙事件', chapter: '', type: '主线' }
+			]
+		}]);
+
+		await TimelineBoardRenderer.render({
+			app: mockApp,
+			plugin: mockPlugin,
+			container: container as unknown as HTMLElement,
+			files: [],
+			foreshadowingMap: new Map(),
+			currentBookPath: 'NovelA',
+			currentTimelineFilter: [],
+			currentTimelineLoreFilter: ['乙'],
+			onSaveStateChange: vi.fn(),
+			reloadBoard: vi.fn(),
+			getChapterEvents: vi.fn().mockReturnValue([])
+		});
+
+		const rows = container.querySelectorAll('.wn-timeline-item-row');
+		expect(rows).toHaveLength(2);
+		expect(rows[0].getAttribute('data-item-index')).toBe('0');
+		expect(rows[1].getAttribute('data-item-index')).toBe('1');
+		expect(rows[0].textContent).toContain('甲事件');
+		expect(rows[1].textContent).toContain('乙事件');
+		const loreBadges = container.querySelector('.wn-timeline-node-lore-badges');
+		expect(loreBadges).not.toBeNull();
+		expect(loreBadges?.querySelectorAll('.wn-badge-lore')).toHaveLength(1);
+	});
+
 	describe('descending viewing order and index invariants', () => {
 		it('should render timeline nodes in descending order without mutating loaded entries array', async () => {
 			const rawEntries = [
@@ -1076,14 +1169,15 @@ describe('TimelineBoardRenderer', () => {
 					...mockPlugin,
 					timelineManager: {
 						...mockPlugin.timelineManager,
-						loadEntries: vi.fn().mockResolvedValue(rawEntries)
+						loadEntries: vi.fn().mockResolvedValue(rawEntries),
+						getTimelineFile: vi.fn().mockReturnValue(createMockFile('timeline.md', 'NovelA/timeline.md'))
 					}
 				},
 				container: container as unknown as HTMLElement,
 				files: [],
 				foreshadowingMap: new Map(),
 				currentBookPath: 'NovelA',
-				currentTimelineFilter: 'all',
+				currentTimelineFilter: [],
 				isDescending: true,
 				onSaveStateChange: vi.fn(),
 				reloadBoard: vi.fn(),
@@ -1117,6 +1211,7 @@ describe('TimelineBoardRenderer', () => {
 					timelineManager: {
 						...mockPlugin.timelineManager,
 						loadEntries: vi.fn().mockResolvedValue(rawEntries),
+						getTimelineFile: vi.fn().mockReturnValue(createMockFile('timeline.md', 'NovelA/timeline.md')),
 						deleteEntry: deleteEntrySpy,
 						updateEntry: updateEntrySpy
 					}
@@ -1125,7 +1220,7 @@ describe('TimelineBoardRenderer', () => {
 				files: [],
 				foreshadowingMap: new Map(),
 				currentBookPath: 'NovelA',
-				currentTimelineFilter: 'all',
+				currentTimelineFilter: [],
 				isDescending: true,
 				onSaveStateChange: vi.fn(),
 				reloadBoard: vi.fn(),
@@ -1146,7 +1241,7 @@ describe('TimelineBoardRenderer', () => {
 			confirmBtn.onclick?.();
 
 			// deleteEntry must be called with originalIndex = 1
-			expect(deleteEntrySpy).toHaveBeenCalledWith(1, 'NovelA');
+			expect(deleteEntrySpy).toHaveBeenCalledWith(1, 'NovelA', expect.anything());
 
 			// Now test inline edit on second displayed node (entry0 "第一年", original index 0)
 			const descEls = container.querySelectorAll('.wn-timeline-item-desc');
@@ -1157,7 +1252,7 @@ describe('TimelineBoardRenderer', () => {
 			descEl0.onblur?.();
 
 			// updateEntry must be called with originalIndex = 0
-			expect(updateEntrySpy).toHaveBeenCalledWith(0, expect.objectContaining({ time: '第一年' }), 'NovelA');
+			expect(updateEntrySpy).toHaveBeenCalledWith(0, expect.objectContaining({ time: '第一年' }), 'NovelA', expect.anything());
 		});
 
 		it('should render adjacent chapter in descending gap between nodes', async () => {
@@ -1174,14 +1269,15 @@ describe('TimelineBoardRenderer', () => {
 					...mockPlugin,
 					timelineManager: {
 						...mockPlugin.timelineManager,
-						loadEntries: vi.fn().mockResolvedValue(rawEntries)
+						loadEntries: vi.fn().mockResolvedValue(rawEntries),
+						getTimelineFile: vi.fn().mockReturnValue(createMockFile('timeline.md', 'NovelA/timeline.md'))
 					}
 				},
 				container: container as unknown as HTMLElement,
 				files: [chap1],
 				foreshadowingMap: new Map(),
 				currentBookPath: 'NovelA',
-				currentTimelineFilter: 'all',
+				currentTimelineFilter: [],
 				isDescending: true,
 				onSaveStateChange: vi.fn(),
 				reloadBoard: vi.fn(),
@@ -1215,14 +1311,15 @@ describe('TimelineBoardRenderer', () => {
 					...mockPlugin,
 					timelineManager: {
 						...mockPlugin.timelineManager,
-						loadEntries: vi.fn().mockResolvedValue(rawEntries)
+						loadEntries: vi.fn().mockResolvedValue(rawEntries),
+						getTimelineFile: vi.fn().mockReturnValue(createMockFile('timeline.md', 'NovelA/timeline.md'))
 					}
 				},
 				container: container as unknown as HTMLElement,
 				files: [chap1],
 				foreshadowingMap: new Map(),
 				currentBookPath: 'NovelA',
-				currentTimelineFilter: 'all',
+				currentTimelineFilter: [],
 				isDescending: true,
 				onSaveStateChange: vi.fn(),
 				reloadBoard: vi.fn(),
@@ -1237,6 +1334,894 @@ describe('TimelineBoardRenderer', () => {
 			const calls = (CorkboardGridRenderer.render as ReturnType<typeof vi.fn>).mock.calls;
 			const cardCall = calls.find(c => (c[0].files as TFile[]).includes(chap1));
 			expect(cardCall).toBeDefined();
+		});
+	});
+
+	describe('Security and Lifecycle', () => {
+		it('assigns distinct stable entry indexes to nodes with identical time text', async () => {
+			const rawEntries = [
+				{ time: '同一天', description: '事件1', items: [{ description: '事件1', chapter: '' }] },
+				{ time: '同一天', description: '事件2', items: [{ description: '事件2', chapter: '' }] }
+			];
+
+			const options: TimelineBoardOptions = {
+				app: mockApp,
+				plugin: {
+					...mockPlugin,
+					timelineManager: {
+						...mockPlugin.timelineManager,
+						loadEntries: vi.fn().mockResolvedValue(rawEntries),
+						getTimelineFile: vi.fn().mockReturnValue(createMockFile('timeline.md', 'NovelA/timeline.md'))
+					}
+				},
+				container: container as unknown as HTMLElement,
+				files: [],
+				foreshadowingMap: new Map(),
+				currentBookPath: 'NovelA',
+				currentTimelineFilter: [],
+				isDescending: false,
+				onSaveStateChange: vi.fn(),
+				reloadBoard: vi.fn(),
+				getChapterEvents: vi.fn().mockReturnValue([])
+			};
+
+			await TimelineBoardRenderer.render(options);
+			const rowEls = container.querySelectorAll('.wn-timeline-item-row');
+			expect(rowEls.length).toBe(2);
+			expect(rowEls[0].getAttribute('data-entry-index')).toBe('0');
+			expect(rowEls[1].getAttribute('data-entry-index')).toBe('1');
+		});
+
+		it('should safely render timeline nodes with special characters in time field without throwing querySelector syntax errors', async () => {
+			const rawEntries = [
+				{ time: '第一年 [特殊: {字符}] #1', description: '描述1', items: [{ description: '描述1', chapter: '' }] }
+			];
+
+			const options: TimelineBoardOptions = {
+				app: mockApp,
+				plugin: {
+					...mockPlugin,
+					timelineManager: {
+						...mockPlugin.timelineManager,
+						loadEntries: vi.fn().mockResolvedValue(rawEntries),
+						getTimelineFile: vi.fn().mockReturnValue(createMockFile('timeline.md', 'NovelA/timeline.md'))
+					}
+				},
+				container: container as unknown as HTMLElement,
+				files: [],
+				foreshadowingMap: new Map(),
+				currentBookPath: 'NovelA',
+				currentTimelineFilter: [],
+				isDescending: false,
+				onSaveStateChange: vi.fn(),
+				reloadBoard: vi.fn(),
+				getChapterEvents: vi.fn().mockReturnValue([])
+			};
+
+			await expect(TimelineBoardRenderer.render(options)).resolves.not.toThrow();
+			const node = container.querySelector('.wn-timeline-node');
+			expect(node).not.toBeNull();
+		});
+
+		it('should cancel requestAnimationFrame on cleanup', async () => {
+			let cleanupFn: (() => void) | null = null;
+			const mockOwner = {
+				register: (fn: () => void) => { cleanupFn = fn; }
+			};
+			const chap1 = createMockFile('第1章.md', 'NovelA/第1章.md');
+			const rawEntries = [
+				{ time: '第一年', description: '描述1', items: [{ description: '描述1', chapter: '第1章' }] },
+				{ time: '第三年', description: '描述3', items: [{ description: '描述3', chapter: '第1章' }] }
+			];
+
+			const options: TimelineBoardOptions = {
+				app: mockApp,
+				plugin: {
+					...mockPlugin,
+					timelineManager: {
+						...mockPlugin.timelineManager,
+						loadEntries: vi.fn().mockResolvedValue(rawEntries),
+						getTimelineFile: vi.fn().mockReturnValue(createMockFile('timeline.md', 'NovelA/timeline.md'))
+					}
+				},
+				container: container as unknown as HTMLElement,
+				files: [chap1],
+				foreshadowingMap: new Map(),
+				currentBookPath: 'NovelA',
+				currentTimelineFilter: [],
+				isDescending: false,
+				onSaveStateChange: vi.fn(),
+				reloadBoard: vi.fn(),
+				getChapterEvents: vi.fn().mockReturnValue([]),
+				ownerComponent: mockOwner as unknown as Component
+			};
+
+			mockOwnerWindow.cancelAnimationFrame.mockClear();
+			await TimelineBoardRenderer.render(options);
+			const mainCol = container.querySelector('.wn-timeline-waterfall-main');
+			mainCol?.dispatchEvent('scroll');
+			expect(cleanupFn).toBeDefined();
+			if (cleanupFn) (cleanupFn as () => void)();
+			expect(mockOwnerWindow.cancelAnimationFrame).toHaveBeenCalled();
+		});
+
+		it('renders trajectory mode and resets viewport to panX=0, panY=0, scale=1 on render and repeated renders', async () => {
+			const rawEntries: TimelineEntry[] = [
+				{ time: '第一年', description: '描述1', chapter: '第1章', rawBlock: '', items: [{ description: '描述1', chapter: '第1章', type: '主线' }] }
+			];
+
+			const options: TimelineBoardOptions = {
+				app: mockApp,
+				plugin: {
+					...mockPlugin,
+					timelineManager: {
+						...mockPlugin.timelineManager,
+						loadEntries: vi.fn().mockResolvedValue(rawEntries),
+						getTimelineFile: vi.fn().mockReturnValue(createMockFile('timeline.md', 'NovelA/timeline.md'))
+					}
+				},
+				container: container as unknown as HTMLElement,
+				files: [createMockFile('第1章.md', 'NovelA/第1章.md')],
+				foreshadowingMap: new Map(),
+				currentBookPath: 'NovelA',
+				currentTimelineFilter: [],
+				isDescending: false,
+				isTrajectoryMode: true,
+				onSaveStateChange: vi.fn(),
+				reloadBoard: vi.fn(),
+				getChapterEvents: vi.fn().mockReturnValue([])
+			};
+
+			await TimelineBoardRenderer.render(options);
+			const grid = container.querySelector('.wn-trajectory-grid');
+			expect(grid).toBeDefined();
+			expect(grid?.style.transform).toBe('translate3d(0px, 0px, 0) scale(1)');
+
+			// Repeated render also starts at default viewport
+			container.empty();
+			await TimelineBoardRenderer.render(options);
+			const grid2 = container.querySelector('.wn-trajectory-grid');
+			expect(grid2?.style.transform).toBe('translate3d(0px, 0px, 0) scale(1)');
+		});
+
+		it('renders trajectory mode without reading foreshadowingMap', async () => {
+			const container = new MockElement();
+			const getSpy = vi.fn();
+			const dummyMap = {
+				get: getSpy,
+				has: vi.fn(),
+				entries: vi.fn(),
+				keys: vi.fn(),
+				values: vi.fn()
+			} as unknown as Map<string, import('../src/types/foreshadowing').ParsedForeshadowingEntry[]>;
+
+			const options: TimelineBoardOptions = {
+				app: mockApp,
+				plugin: {
+					...mockPlugin,
+					timelineManager: {
+						...mockPlugin.timelineManager,
+						loadEntries: vi.fn().mockResolvedValue([]),
+						getTimelineFile: vi.fn().mockReturnValue(createMockFile('timeline.md', 'NovelA/timeline.md'))
+					}
+				},
+				container: container as unknown as HTMLElement,
+				files: [createMockFile('第1章.md', 'NovelA/第1章.md')],
+				foreshadowingMap: dummyMap,
+				currentBookPath: 'NovelA',
+				currentTimelineFilter: [],
+				isDescending: false,
+				isTrajectoryMode: true,
+				onSaveStateChange: vi.fn(),
+				reloadBoard: vi.fn(),
+				getChapterEvents: vi.fn().mockReturnValue([])
+			};
+
+			await TimelineBoardRenderer.render(options);
+			expect(getSpy).not.toHaveBeenCalled();
+		});
+
+		it('displays same-name typed nodes separately and filters whole nodes', async () => {
+			const mixedEntries: TimelineEntry[] = [
+				{
+					time: '第一年',
+					type: '主线',
+					description: '主线事件',
+					chapter: '第1章',
+					rawBlock: '',
+					items: [{ description: '主线事件描述', chapter: '第1章' }]
+				},
+				{
+					time: '第一年', type: '支线', description: '支线事件', chapter: '第2章', rawBlock: '',
+					items: [{ description: '支线事件描述', chapter: '第2章' }]
+				},
+				{
+					time: '第一年', type: '日常', description: '日常事件', chapter: '第3章', rawBlock: '',
+					items: [{ description: '日常事件描述', chapter: '第3章' }]
+				},
+				{
+					time: '第二年', description: '无类型旧事件', chapter: '第4章', rawBlock: '',
+					items: [{ description: '无类型描述', chapter: '第4章' }]
+				},
+				{
+					time: '第三年', type: 'all', description: '字面量all事件', chapter: '第5章', rawBlock: '',
+					items: [{ description: 'all类型描述', chapter: '第5章' }]
+				}
+			];
+
+			const renderWithOptions = async (filter: readonly string[] = [], isDescending = false, loreFilter?: string[]) => {
+				const c = new MockElement();
+				await TimelineBoardRenderer.render({
+					app: mockApp,
+					plugin: {
+						...mockPlugin,
+						timelineManager: {
+							...mockPlugin.timelineManager,
+							loadEntries: vi.fn().mockResolvedValue(mixedEntries),
+							getTimelineFile: vi.fn().mockReturnValue(createMockFile('timeline.md', 'NovelA/timeline.md'))
+						}
+					},
+					container: c as unknown as HTMLElement,
+					files: [
+						createMockFile('第1章.md', 'NovelA/第1章.md'),
+						createMockFile('第2章.md', 'NovelA/第2章.md'),
+						createMockFile('第3章.md', 'NovelA/第3章.md'),
+						createMockFile('第4章.md', 'NovelA/第4章.md'),
+						createMockFile('第5章.md', 'NovelA/第5章.md')
+					],
+					foreshadowingMap: new Map(),
+					currentBookPath: 'NovelA',
+					currentTimelineFilter: filter,
+					currentTimelineLoreFilter: loreFilter,
+					isDescending,
+					onSaveStateChange: vi.fn(),
+					reloadBoard: vi.fn(),
+					getChapterEvents: vi.fn().mockReturnValue([])
+				});
+				return c;
+			};
+
+			// Empty filter: all entries including untyped are rendered.
+			const cAll = await renderWithOptions([]);
+			const badgesAll = cAll.querySelectorAll('.wn-timeline-type-badge');
+			expect(badgesAll.map(b => b.textContent)).toEqual(['主线', '支线', '日常', 'all']);
+			const itemRowsAll = cAll.querySelectorAll('.wn-timeline-item-row');
+			expect(itemRowsAll.length).toBe(5);
+
+			// Filtering by single type retains only that node, excluding untyped.
+			const cSub = await renderWithOptions(['支线']);
+			const nodesSub = cSub.querySelectorAll('.wn-timeline-node');
+			expect(nodesSub.length).toBe(1);
+			const badgesSub = cSub.querySelectorAll('.wn-timeline-type-badge');
+			expect(badgesSub.map(b => b.textContent)).toEqual(['支线']);
+			const itemRowsSub = cSub.querySelectorAll('.wn-timeline-item-row');
+			expect(itemRowsSub.length).toBe(1);
+			expect(itemRowsSub[0].attributes.get('data-item-index')).toBe('0');
+			expect(itemRowsSub[0].querySelector('.wn-timeline-item-desc')?.textContent).toBe('支线事件描述');
+
+			// Multi-selection: selecting ['主线', '支线'] retains both, excluding '日常', untyped, and 'all'.
+			const cMulti = await renderWithOptions(['主线', '支线']);
+			const badgesMulti = cMulti.querySelectorAll('.wn-timeline-type-badge');
+			expect(badgesMulti.map(b => b.textContent)).toEqual(['主线', '支线']);
+			const nodesMulti = cMulti.querySelectorAll('.wn-timeline-node');
+			expect(nodesMulti.length).toBe(2);
+
+			// Preserves original indices in allEntries even with same-name nodes and descending order
+			const cDesc = await renderWithOptions(['主线', '支线'], true);
+			const nodesDesc = cDesc.querySelectorAll('.wn-timeline-node');
+			expect(nodesDesc.length).toBe(2);
+			const itemsDesc = cDesc.querySelectorAll('.wn-timeline-item-row');
+			// In descending order, '支线' (index 1) renders before '主线' (index 0)
+			expect(itemsDesc[0].querySelector('.wn-timeline-item-desc')?.textContent).toBe('支线事件描述');
+			expect(itemsDesc[1].querySelector('.wn-timeline-item-desc')?.textContent).toBe('主线事件描述');
+			expect(itemsDesc.map(item => item.getAttribute('data-entry-index'))).toEqual(['1', '0']);
+
+			// Custom type named 'all' can be selected explicitly
+			const cCustomAll = await renderWithOptions(['all']);
+			const badgesCustomAll = cCustomAll.querySelectorAll('.wn-timeline-type-badge');
+			expect(badgesCustomAll.map(b => b.textContent)).toEqual(['all']);
+			expect(cCustomAll.querySelectorAll('.wn-timeline-node').length).toBe(1);
+		});
+
+		it('resolves comma-bearing chapter link and does not classify it as unscheduled', async () => {
+			const commaChapter = createMockFile('第1章，你好.md', 'NovelA/第1章，你好.md');
+			const entriesWithComma: TimelineEntry[] = [
+				{
+					time: '第一年',
+					type: '主线',
+					description: '主线事件',
+					chapter: '["第1章，你好"]',
+					rawBlock: '',
+					items: [{ description: '主线事件描述', chapter: '["第1章，你好"]' }]
+				}
+			];
+
+			(CorkboardGridRenderer.render as ReturnType<typeof vi.fn>).mockClear();
+			const c = new MockElement();
+			await TimelineBoardRenderer.render({
+				app: mockApp,
+				plugin: {
+					...mockPlugin,
+					timelineManager: {
+						...mockPlugin.timelineManager,
+						loadEntries: vi.fn().mockResolvedValue(entriesWithComma),
+						getTimelineFile: vi.fn().mockReturnValue(createMockFile('timeline.md', 'NovelA/timeline.md'))
+					}
+				},
+				container: c as unknown as HTMLElement,
+				files: [commaChapter],
+				foreshadowingMap: new Map(),
+				currentBookPath: 'NovelA',
+				currentTimelineFilter: [],
+				isDescending: false,
+				onSaveStateChange: vi.fn(),
+				reloadBoard: vi.fn(),
+				getChapterEvents: vi.fn().mockReturnValue([])
+			});
+
+			// CorkboardGridRenderer should receive empty files for unscheduled since commaChapter is scheduled
+			const lastCall = (CorkboardGridRenderer.render as ReturnType<typeof vi.fn>).mock.calls.at(-1);
+			expect(lastCall?.[0]?.files).toEqual([]);
+		});
+	});
+
+	describe('Timeline editor lifecycle and pending save interaction ordering regressions', () => {
+		it('tears down sub-event editor before onSaveStateChange(false) and reloadBoard on successful save', async () => {
+			const callOrder: string[] = [];
+			const updateEntrySpy = vi.fn().mockImplementation(async () => {
+				callOrder.push('updateEntry');
+			});
+			const onSaveStateChangeSpy = vi.fn().mockImplementation((isSaving: boolean) => {
+				callOrder.push(`saveState:${isSaving}`);
+			});
+			const reloadBoardSpy = vi.fn().mockImplementation(() => {
+				callOrder.push('reloadBoard');
+			});
+
+			const options: TimelineBoardOptions = {
+				app: mockApp,
+				plugin: {
+					...mockPlugin,
+					timelineManager: {
+						...mockPlugin.timelineManager,
+						loadEntries: vi.fn().mockResolvedValue([
+							{ time: '第一年', description: '初始事件', items: [{ description: '初始事件', chapter: '' }] }
+						]),
+						updateEntry: updateEntrySpy
+					}
+				},
+				container: container as unknown as HTMLElement,
+				files: [],
+				foreshadowingMap: new Map(),
+				currentBookPath: 'NovelA',
+				currentTimelineFilter: [],
+				onSaveStateChange: onSaveStateChangeSpy,
+				reloadBoard: reloadBoardSpy,
+				getChapterEvents: vi.fn().mockReturnValue([])
+			};
+
+			await TimelineBoardRenderer.render(options);
+
+			const addSubEventBtn = container.querySelector('.wn-timeline-add-sub-event-btn') as unknown as MockElement;
+			addSubEventBtn.onclick?.();
+
+			const editingDesc = container.querySelector('.wn-timeline-item-desc.is-editing') as unknown as MockElement;
+			expect(editingDesc).not.toBeNull();
+			expect(editingDesc.hasClass('wn-sticky-note-paragraph-editor')).toBe(true);
+
+			editingDesc.textContent = '新子事件内容';
+			await editingDesc.onblur?.();
+
+			// Teardown must be complete
+			expect(editingDesc.hasClass('wn-sticky-note-paragraph-editor')).toBe(false);
+			expect(editingDesc.hasClass('is-editing')).toBe(false);
+			expect(editingDesc.getAttribute('contenteditable')).toBeNull();
+
+			// Check order: updateEntry, saveState:false, reloadBoard
+			expect(updateEntrySpy).toHaveBeenCalledTimes(1);
+			expect(callOrder).toEqual([
+				'saveState:true',
+				'updateEntry',
+				'saveState:false',
+				'reloadBoard'
+			]);
+		});
+
+		it('tears down sub-event and cleans up temporary row on empty-cancel without writing', async () => {
+			const updateEntrySpy = vi.fn();
+			const reloadBoardSpy = vi.fn();
+
+			const options: TimelineBoardOptions = {
+				app: mockApp,
+				plugin: {
+					...mockPlugin,
+					timelineManager: {
+						...mockPlugin.timelineManager,
+						loadEntries: vi.fn().mockResolvedValue([
+							{ time: '第一年', description: '初始事件', items: [{ description: '初始事件', chapter: '' }] }
+						]),
+						updateEntry: updateEntrySpy
+					}
+				},
+				container: container as unknown as HTMLElement,
+				files: [],
+				foreshadowingMap: new Map(),
+				currentBookPath: 'NovelA',
+				currentTimelineFilter: [],
+				onSaveStateChange: vi.fn(),
+				reloadBoard: reloadBoardSpy,
+				getChapterEvents: vi.fn().mockReturnValue([])
+			};
+
+			await TimelineBoardRenderer.render(options);
+
+			const addSubEventBtn = container.querySelector('.wn-timeline-add-sub-event-btn') as unknown as MockElement;
+			addSubEventBtn.onclick?.();
+
+			const editingDesc = container.querySelector('.wn-timeline-item-desc.is-editing') as unknown as MockElement;
+			expect(editingDesc).not.toBeNull();
+			editingDesc.textContent = '   '; // empty/whitespace
+			await editingDesc.onblur?.();
+
+			expect(updateEntrySpy).not.toHaveBeenCalled();
+			expect(editingDesc.hasClass('wn-sticky-note-paragraph-editor')).toBe(false);
+			expect(editingDesc.hasClass('is-editing')).toBe(false);
+			expect(reloadBoardSpy).toHaveBeenCalledTimes(1);
+		});
+
+		it('preserves unsaved editable draft and does not reload on sub-event save error, allowing retry', async () => {
+			let fail = true;
+			const updateEntrySpy = vi.fn().mockImplementation(async () => {
+				if (fail) throw new Error('Disk write failed');
+			});
+			const reloadBoardSpy = vi.fn();
+
+			const options: TimelineBoardOptions = {
+				app: mockApp,
+				plugin: {
+					...mockPlugin,
+					timelineManager: {
+						...mockPlugin.timelineManager,
+						loadEntries: vi.fn().mockResolvedValue([
+							{ time: '第一年', description: '初始事件', items: [{ description: '初始事件', chapter: '' }] }
+						]),
+						updateEntry: updateEntrySpy
+					}
+				},
+				container: container as unknown as HTMLElement,
+				files: [],
+				foreshadowingMap: new Map(),
+				currentBookPath: 'NovelA',
+				currentTimelineFilter: [],
+				onSaveStateChange: vi.fn(),
+				reloadBoard: reloadBoardSpy,
+				getChapterEvents: vi.fn().mockReturnValue([])
+			};
+
+			await TimelineBoardRenderer.render(options);
+
+			const addSubEventBtn = container.querySelector('.wn-timeline-add-sub-event-btn') as unknown as MockElement;
+			addSubEventBtn.onclick?.();
+
+			const editingDesc = container.querySelector('.wn-timeline-item-desc.is-editing') as unknown as MockElement;
+			editingDesc.textContent = '草稿子事件';
+			await editingDesc.onblur?.();
+
+			// On failure, draft remains editable, not torn down, reloadBoard not called
+			expect(updateEntrySpy).toHaveBeenCalledTimes(1);
+			expect(editingDesc.hasClass('wn-sticky-note-paragraph-editor')).toBe(true);
+			expect(editingDesc.hasClass('is-editing')).toBe(true);
+			expect(editingDesc.textContent).toBe('草稿子事件');
+			expect(reloadBoardSpy).not.toHaveBeenCalled();
+
+			// Retry: subsequent blur succeeds
+			fail = false;
+			await editingDesc.onblur?.();
+			expect(updateEntrySpy).toHaveBeenCalledTimes(2);
+			expect(editingDesc.hasClass('wn-sticky-note-paragraph-editor')).toBe(false);
+			expect(editingDesc.hasClass('is-editing')).toBe(false);
+			expect(reloadBoardSpy).toHaveBeenCalledTimes(1);
+		});
+
+		it('tears down existing description editor before onSaveStateChange(false) and reloadBoard', async () => {
+			const callOrder: string[] = [];
+			const updateEntrySpy = vi.fn().mockImplementation(async () => {
+				callOrder.push('updateEntry');
+			});
+			const onSaveStateChangeSpy = vi.fn().mockImplementation((isSaving: boolean) => {
+				callOrder.push(`saveState:${isSaving}`);
+			});
+			const reloadBoardSpy = vi.fn().mockImplementation(() => {
+				callOrder.push('reloadBoard');
+			});
+
+			const options: TimelineBoardOptions = {
+				app: mockApp,
+				plugin: {
+					...mockPlugin,
+					timelineManager: {
+						...mockPlugin.timelineManager,
+						loadEntries: vi.fn().mockResolvedValue([
+							{ time: '第一年', description: '旧描述', items: [{ description: '旧描述', chapter: '' }] }
+						]),
+						updateEntry: updateEntrySpy
+					}
+				},
+				container: container as unknown as HTMLElement,
+				files: [],
+				foreshadowingMap: new Map(),
+				currentBookPath: 'NovelA',
+				currentTimelineFilter: [],
+				onSaveStateChange: onSaveStateChangeSpy,
+				reloadBoard: reloadBoardSpy,
+				getChapterEvents: vi.fn().mockReturnValue([])
+			};
+
+			await TimelineBoardRenderer.render(options);
+
+			const descEl = container.querySelector('.wn-timeline-item-desc') as unknown as MockElement;
+			descEl.onclick?.({ stopPropagation: vi.fn() });
+			expect(descEl.hasClass('wn-sticky-note-paragraph-editor')).toBe(true);
+
+			descEl.textContent = '新描述';
+			await descEl.onblur?.();
+
+			expect(descEl.hasClass('wn-sticky-note-paragraph-editor')).toBe(false);
+			expect(descEl.hasClass('is-editing')).toBe(false);
+			expect(descEl.getAttribute('contenteditable')).toBeNull();
+
+			expect(callOrder).toEqual([
+				'saveState:true',
+				'updateEntry',
+				'saveState:false',
+				'reloadBoard'
+			]);
+		});
+
+		it('tears down existing description editor on unchanged blur without calling updateEntry', async () => {
+			const updateEntrySpy = vi.fn();
+			const reloadBoardSpy = vi.fn();
+
+			const options: TimelineBoardOptions = {
+				app: mockApp,
+				plugin: {
+					...mockPlugin,
+					timelineManager: {
+						...mockPlugin.timelineManager,
+						loadEntries: vi.fn().mockResolvedValue([
+							{ time: '第一年', description: '旧描述', items: [{ description: '旧描述', chapter: '' }] }
+						]),
+						updateEntry: updateEntrySpy
+					}
+				},
+				container: container as unknown as HTMLElement,
+				files: [],
+				foreshadowingMap: new Map(),
+				currentBookPath: 'NovelA',
+				currentTimelineFilter: [],
+				onSaveStateChange: vi.fn(),
+				reloadBoard: reloadBoardSpy,
+				getChapterEvents: vi.fn().mockReturnValue([])
+			};
+
+			await TimelineBoardRenderer.render(options);
+
+			const descEl = container.querySelector('.wn-timeline-item-desc') as unknown as MockElement;
+			descEl.onclick?.({ stopPropagation: vi.fn() });
+			expect(descEl.hasClass('wn-sticky-note-paragraph-editor')).toBe(true);
+
+			// Unchanged blur
+			await descEl.onblur?.();
+
+			expect(updateEntrySpy).not.toHaveBeenCalled();
+			expect(descEl.hasClass('wn-sticky-note-paragraph-editor')).toBe(false);
+			expect(descEl.hasClass('is-editing')).toBe(false);
+			expect(reloadBoardSpy).toHaveBeenCalledTimes(1);
+		});
+
+		it('preserves draft on existing description error and allows retry without reloadBoard', async () => {
+			let fail = true;
+			const updateEntrySpy = vi.fn().mockImplementation(async () => {
+				if (fail) throw new Error('Conflict or disk error');
+			});
+			const reloadBoardSpy = vi.fn();
+
+			const options: TimelineBoardOptions = {
+				app: mockApp,
+				plugin: {
+					...mockPlugin,
+					timelineManager: {
+						...mockPlugin.timelineManager,
+						loadEntries: vi.fn().mockResolvedValue([
+							{ time: '第一年', description: '旧描述', items: [{ description: '旧描述', chapter: '' }] }
+						]),
+						updateEntry: updateEntrySpy
+					}
+				},
+				container: container as unknown as HTMLElement,
+				files: [],
+				foreshadowingMap: new Map(),
+				currentBookPath: 'NovelA',
+				currentTimelineFilter: [],
+				onSaveStateChange: vi.fn(),
+				reloadBoard: reloadBoardSpy,
+				getChapterEvents: vi.fn().mockReturnValue([])
+			};
+
+			await TimelineBoardRenderer.render(options);
+
+			const descEl = container.querySelector('.wn-timeline-item-desc') as unknown as MockElement;
+			descEl.onclick?.({ stopPropagation: vi.fn() });
+
+			descEl.textContent = '修改后的草稿';
+			await descEl.onblur?.();
+
+			expect(descEl.hasClass('wn-sticky-note-paragraph-editor')).toBe(true);
+			expect(descEl.hasClass('is-editing')).toBe(true);
+			expect(descEl.textContent).toBe('修改后的草稿');
+			expect(reloadBoardSpy).not.toHaveBeenCalled();
+
+			fail = false;
+			await descEl.onblur?.();
+			expect(descEl.hasClass('wn-sticky-note-paragraph-editor')).toBe(false);
+			expect(descEl.hasClass('is-editing')).toBe(false);
+			expect(reloadBoardSpy).toHaveBeenCalledTimes(1);
+		});
+
+		it('awaits pending inline save before chapter drop captures expectedEntry snapshots', async () => {
+			let resolveUpdate: (() => void) | null = null;
+			const updateEntrySpy = vi.fn().mockImplementation(() => {
+				return new Promise<void>((resolve) => {
+					resolveUpdate = resolve;
+				});
+			});
+			const syncChapterSpy = vi.fn().mockResolvedValue(undefined);
+			const chapterFile = createMockFile('第1章.md', 'NovelA/第1章.md');
+			(mockApp.vault.getAbstractFileByPath as ReturnType<typeof vi.fn>).mockReturnValue(chapterFile);
+
+			const options: TimelineBoardOptions = {
+				app: mockApp,
+				plugin: {
+					...mockPlugin,
+					timelineManager: {
+						...mockPlugin.timelineManager,
+						loadEntries: vi.fn().mockResolvedValue([
+							{ time: '第一年', description: '原描述', items: [{ description: '原描述', chapter: '' }] }
+						]),
+						updateEntry: updateEntrySpy,
+						syncChapterToEventItem: syncChapterSpy
+					}
+				},
+				container: container as unknown as HTMLElement,
+				files: [chapterFile],
+				foreshadowingMap: new Map(),
+				currentBookPath: 'NovelA',
+				currentTimelineFilter: [],
+				onSaveStateChange: vi.fn(),
+				reloadBoard: vi.fn(),
+				getChapterEvents: vi.fn().mockReturnValue([])
+			};
+
+			await TimelineBoardRenderer.render(options);
+
+			const descEl = container.querySelector('.wn-timeline-item-desc') as unknown as MockElement;
+			descEl.onclick?.({ stopPropagation: vi.fn() });
+			descEl.textContent = '保存后的新描述';
+
+			// Invoke blur WITHOUT awaiting it
+			void descEl.onblur?.();
+
+			// Immediately drop chapter onto same row
+			const itemRow = container.querySelector('.wn-timeline-item-row') as unknown as MockElement;
+			itemRow.dispatchEvent('drop', {
+				preventDefault: vi.fn(),
+				stopPropagation: vi.fn(),
+				dataTransfer: {
+					types: ['application/wn-chapter-path'],
+					getData: (format: string) => format === 'application/wn-chapter-path' ? 'NovelA/第1章.md' : ''
+				}
+			});
+
+			// At this point, updateEntry is still pending
+			expect(updateEntrySpy).toHaveBeenCalledTimes(1);
+			expect(syncChapterSpy).not.toHaveBeenCalled();
+
+			// Complete the pending inline save
+			resolveUpdate!();
+			await new Promise((r) => setTimeout(r, 10));
+
+			// Now syncChapterToEventItem must have run with expectedEntry containing the NEW description
+			expect(syncChapterSpy).toHaveBeenCalledTimes(1);
+			const passedTargetEvents = syncChapterSpy.mock.calls[0][1];
+			expect(passedTargetEvents[0].expectedEntry.items[0].description).toBe('保存后的新描述');
+		});
+
+		it('aborts chapter drop when pending inline save fails, preserving draft and avoiding stale conflict', async () => {
+			let rejectUpdate: ((err: Error) => void) | null = null;
+			const updateEntrySpy = vi.fn().mockImplementation(() => {
+				return new Promise<void>((_, reject) => {
+					rejectUpdate = reject;
+				});
+			});
+			const syncChapterSpy = vi.fn();
+			const chapterFile = createMockFile('第1章.md', 'NovelA/第1章.md');
+			(mockApp.vault.getAbstractFileByPath as ReturnType<typeof vi.fn>).mockReturnValue(chapterFile);
+
+			const options: TimelineBoardOptions = {
+				app: mockApp,
+				plugin: {
+					...mockPlugin,
+					timelineManager: {
+						...mockPlugin.timelineManager,
+						loadEntries: vi.fn().mockResolvedValue([
+							{ time: '第一年', description: '原描述', items: [{ description: '原描述', chapter: '' }] }
+						]),
+						updateEntry: updateEntrySpy,
+						syncChapterToEventItem: syncChapterSpy
+					}
+				},
+				container: container as unknown as HTMLElement,
+				files: [chapterFile],
+				foreshadowingMap: new Map(),
+				currentBookPath: 'NovelA',
+				currentTimelineFilter: [],
+				onSaveStateChange: vi.fn(),
+				reloadBoard: vi.fn(),
+				getChapterEvents: vi.fn().mockReturnValue([])
+			};
+
+			await TimelineBoardRenderer.render(options);
+
+			const descEl = container.querySelector('.wn-timeline-item-desc') as unknown as MockElement;
+			descEl.onclick?.({ stopPropagation: vi.fn() });
+			descEl.textContent = '失败草稿';
+
+			// Invoke blur without awaiting
+			void descEl.onblur?.();
+
+			// Immediately drop chapter
+			const itemRow = container.querySelector('.wn-timeline-item-row') as unknown as MockElement;
+			itemRow.dispatchEvent('drop', {
+				preventDefault: vi.fn(),
+				stopPropagation: vi.fn(),
+				dataTransfer: {
+					types: ['application/wn-chapter-path'],
+					getData: (format: string) => format === 'application/wn-chapter-path' ? 'NovelA/第1章.md' : ''
+				}
+			});
+
+			// The star must roll back its optimistic visual state when the prerequisite save fails.
+			const star = container.querySelector('.wn-card-importance-btn') as unknown as MockElement;
+			const starClick = star.onclick?.({ preventDefault: vi.fn(), stopPropagation: vi.fn() });
+
+			// Reject the pending inline save
+			rejectUpdate!(new Error('Update failed'));
+			await starClick;
+			expect(star.getAttribute('aria-pressed')).toBe('false');
+			await new Promise((r) => setTimeout(r, 10));
+
+			// syncChapterToEventItem must NOT run
+			expect(syncChapterSpy).not.toHaveBeenCalled();
+			// Draft remains in editing mode
+			expect(descEl.hasClass('wn-sticky-note-paragraph-editor')).toBe(true);
+			expect(descEl.textContent).toBe('失败草稿');
+		});
+
+		it('native-like integration: blur save followed immediately by chapter drop succeeds without conflict notice using real TimelineManager and in-memory vault', async () => {
+			const vaultFiles = new Map<string, string>();
+			const chapter1File = createMockFile('第1章.md', 'NovelA/第1章.md');
+			const timelineFile = createMockFile('时间线.md', 'NovelA/时间线.md');
+			vaultFiles.set('NovelA/第1章.md', '# 第1章\n正文内容');
+			vaultFiles.set('NovelA/时间线.md', '');
+
+			const mockVault = {
+				read: vi.fn(async (file: TFile) => vaultFiles.get(file.path) ?? ''),
+				cachedRead: vi.fn(async (file: TFile) => vaultFiles.get(file.path) ?? ''),
+				create: vi.fn(async (path: string, data: string) => {
+					vaultFiles.set(path, data);
+					return path.endsWith('时间线.md') ? timelineFile : createMockFile(path.split('/').pop()!, path);
+				}),
+				modify: vi.fn(async (file: TFile, data: string) => {
+					vaultFiles.set(file.path, data);
+				}),
+				process: vi.fn(async (file: TFile, callback: (content: string) => string) => {
+					// Simulate native delay in processing/writing
+					await new Promise((r) => setTimeout(r, 10));
+					const cur = vaultFiles.get(file.path) ?? '';
+					const updated = callback(cur);
+					vaultFiles.set(file.path, updated);
+					return updated;
+				}),
+				getAbstractFileByPath: vi.fn((path: string) => {
+					if (path === 'NovelA/时间线.md') return timelineFile;
+					if (path === 'NovelA/第1章.md') return chapter1File;
+					return null;
+				}),
+				on: vi.fn()
+			};
+
+			const integrationApp = {
+				vault: mockVault,
+				metadataCache: {
+					getFileCache: vi.fn(),
+					getFirstLinkpathDest: vi.fn((linkText: string) => {
+						if (linkText === '第1章' || linkText === 'NovelA/第1章.md') return chapter1File;
+						return null;
+					}),
+					fileToLinktext: vi.fn((file: TFile) => file.basename)
+				},
+				fileManager: {
+					processFrontMatter: vi.fn()
+				}
+			} as unknown as App;
+
+			const integrationPlugin = {
+				...mockPlugin,
+				isPluginGeneratedFile: vi.fn(() => false),
+				getTrackedMarkdownFiles: vi.fn(() => [chapter1File]),
+				getVaultMarkdownFiles: vi.fn(() => [chapter1File])
+			};
+
+			const realTimelineManager = new TimelineManager(integrationApp, integrationPlugin as unknown as import('../main').default);
+
+			// Append initial node via real TimelineManager
+			await realTimelineManager.appendEntry({
+				time: '第一年',
+				description: '初始事件描述',
+				chapter: '',
+				rawBlock: '',
+				items: [{ description: '初始事件描述', chapter: '' }]
+			}, 'NovelA');
+
+			const renderContainer = new MockElement('wn-timeline-board');
+			const reloadBoardSpy = vi.fn();
+			const onSaveStateChangeSpy = vi.fn();
+
+			await TimelineBoardRenderer.render({
+				app: integrationApp,
+				plugin: {
+					...integrationPlugin,
+					timelineManager: realTimelineManager
+				} as unknown as TimelineBoardPlugin,
+				container: renderContainer as unknown as HTMLElement,
+				files: [chapter1File],
+				foreshadowingMap: new Map(),
+				currentBookPath: 'NovelA',
+				currentTimelineFilter: [],
+				onSaveStateChange: onSaveStateChangeSpy,
+				reloadBoard: reloadBoardSpy,
+				getChapterEvents: vi.fn().mockReturnValue([])
+			});
+
+			const descEl = renderContainer.querySelector('.wn-timeline-item-desc') as unknown as MockElement;
+			expect(descEl).not.toBeNull();
+			descEl.onclick?.({ stopPropagation: vi.fn() });
+			expect(descEl.hasClass('wn-sticky-note-paragraph-editor')).toBe(true);
+
+			// Edit text
+			descEl.textContent = '修改后的事件描述';
+
+			// Invoke blur WITHOUT awaiting
+			void descEl.onblur?.();
+
+			// Immediately drop chapter onto same row WITHOUT awaiting blur
+			const itemRow = renderContainer.querySelector('.wn-timeline-item-row') as unknown as MockElement;
+			itemRow.dispatchEvent('drop', {
+				preventDefault: vi.fn(),
+				stopPropagation: vi.fn(),
+				dataTransfer: {
+					types: ['application/wn-chapter-path'],
+					getData: (format: string) => format === 'application/wn-chapter-path' ? 'NovelA/第1章.md' : ''
+				}
+			});
+
+			// Wait for the observable result rather than assuming a fixed write duration.
+			await vi.waitFor(() => {
+				const finalContent = vaultFiles.get('NovelA/时间线.md') ?? '';
+				expect(finalContent).toContain('修改后的事件描述');
+				expect(finalContent).toContain('[[第1章]]');
+			});
+			expect(reloadBoardSpy).toHaveBeenCalled();
 		});
 	});
 });

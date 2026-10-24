@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { ForeshadowingManager } from '../src/services/ForeshadowingManager';
 import { ForeshadowingStatus } from '../src/types/foreshadowing';
+import { ChapterSorter } from '../src/services/ChapterSorter';
 import { TFile } from 'obsidian';
 import * as pathUtils from '../src/utils/path';
 
@@ -412,6 +413,55 @@ describe('ForeshadowingManager', () => {
 
             expect(map.size).toBe(0);
         });
+
+        it('buildChapterForeshadowingMap creates reference index once for many links across entries', async () => {
+            const manager = new ForeshadowingManager(mockApp, mockPlugin);
+            const vol1Ch1 = Object.assign(new TFile(), { name: '第1章.md', path: 'Book 1/Vol 1/第1章.md', basename: '第1章', extension: 'md' });
+            const vol2Ch1 = Object.assign(new TFile(), { name: '第1章.md', path: 'Book 1/Vol 2/第1章.md', basename: '第1章', extension: 'md' });
+            const ch2 = Object.assign(new TFile(), { name: '第2章.md', path: 'Book 1/第2章.md', basename: '第2章', extension: 'md' });
+            const fFile = Object.assign(new TFile(), { name: 'Foreshadowing.md', path: 'Book 1/Foreshadowing.md', basename: 'Foreshadowing', extension: 'md' });
+
+            mockApp.vault.getAbstractFileByPath.mockImplementation((p: string) => {
+                if (p === 'Book 1/Foreshadowing.md') return fFile;
+                if (p === 'Book 1/Vol 1/第1章.md') return vol1Ch1;
+                if (p === 'Book 1/Vol 2/第1章.md') return vol2Ch1;
+                if (p === 'Book 1/第2章.md') return ch2;
+                return null;
+            });
+            mockPlugin.getTrackedMarkdownFiles.mockReturnValue([vol1Ch1, vol2Ch1, ch2]);
+            mockPlugin.getVaultMarkdownFiles.mockReturnValue([vol1Ch1, vol2Ch1, ch2]);
+
+            const markdown = `
+## Clue 1
+> [[Vol 1/第1章|第1章]] - 2023-01-01
+> Content 1
+
+**状态**：已回收
+**回收记录**：
+- [回收] [[Vol 2/第1章|第1章]] - 2023-01-02：Log 1
+- [回收] [[第2章]] - 2023-01-03：Log 2
+---
+## Clue 2
+> [[Vol 2/第1章]] - 2023-01-04
+> Content 2
+
+**状态**：未回收
+---
+`;
+            const fakeVault = {
+                cachedRead: vi.fn().mockResolvedValue(markdown)
+            };
+
+            const createIndexSpy = vi.spyOn(ChapterSorter, 'createReferenceIndex');
+            const map = await manager.buildChapterForeshadowingMap('Book 1', [vol1Ch1, vol2Ch1, ch2], fakeVault);
+
+            expect(createIndexSpy).toHaveBeenCalledTimes(1);
+            expect(map.get(vol1Ch1.path)).toHaveLength(1);
+            expect(map.get(vol2Ch1.path)).toHaveLength(2); // Clue 1 recovery + Clue 2 source
+            expect(map.get(ch2.path)).toHaveLength(1);
+
+            createIndexSpy.mockRestore();
+        });
     });
 
     describe('Important Marker Management', () => {
@@ -454,6 +504,36 @@ describe('ForeshadowingManager', () => {
             const state2 = await manager.toggleImportance(fFile, '重要线索');
             expect(state2).toBe(false);
             expect(fileContent).not.toContain('<!-- wn-important -->');
+        });
+    });
+
+    describe('getExistingDescriptions and getExistingTags', () => {
+        it('should extract unique descriptions and tags from foreshadowing file', async () => {
+            const manager = new ForeshadowingManager(mockApp, mockPlugin);
+            const sourceFile = Object.assign(new TFile(), { name: '第1章.md', path: 'Book 1/第1章.md', basename: '第1章', extension: 'md', parent: { path: 'Book 1' } });
+            const fFile = Object.assign(new TFile(), { name: 'Foreshadowing.md', path: 'Book 1/Foreshadowing.md', basename: 'Foreshadowing', extension: 'md' });
+
+            mockApp.vault.getAbstractFileByPath.mockImplementation((path: string) => path === 'Book 1/Foreshadowing.md' ? fFile : null);
+            vi.mocked(pathUtils.findBookRoot).mockReturnValue('Book 1');
+
+            const content = `## 宝库钥匙下落\n> [[第1章]]\n> 线索文本\n\n**标签**：#线索, #重要\n**状态**：未回收\n---\n## 宝库钥匙下落\n> [[第2章]]\n> 追加线索\n\n**状态**：未回收\n---\n## 神秘老人身份\n> [[第3章]]\n> 老人说了一句话\n\n**标签**：#人物\n**状态**：未回收\n`;
+            mockApp.vault.cachedRead = vi.fn().mockResolvedValue(content);
+
+            const descriptions = await manager.getExistingDescriptions(sourceFile);
+            expect(descriptions).toEqual(['宝库钥匙下落', '神秘老人身份']);
+
+            const tags = await manager.getExistingTags(sourceFile);
+            expect(tags).toEqual(['线索', '重要', '人物']);
+        });
+
+        it('should return empty array if foreshadowing file does not exist', async () => {
+            const manager = new ForeshadowingManager(mockApp, mockPlugin);
+            const sourceFile = Object.assign(new TFile(), { name: '第1章.md', path: 'Book 1/第1章.md', basename: '第1章', extension: 'md' });
+            mockApp.vault.getAbstractFileByPath.mockReturnValue(null);
+            vi.mocked(pathUtils.findBookRoot).mockReturnValue('Book 1');
+
+            const descriptions = await manager.getExistingDescriptions(sourceFile);
+            expect(descriptions).toEqual([]);
         });
     });
 });

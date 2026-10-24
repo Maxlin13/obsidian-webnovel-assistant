@@ -129,6 +129,9 @@ export interface ChapterNamingRule {
 	enabled: boolean;
 }
 
+/** 沉浸模式辅助区域 */
+export type ImmersiveAuxiliaryRegion = 'top' | 'bottom' | 'left' | 'right';
+
 /** 沉浸模式设置 */
 export interface ImmersiveModeSettings {
 	/** 沉浸模式：顶部插槽组件 ID 列表 */
@@ -155,6 +158,11 @@ export interface ImmersiveModeSettings {
 	immersiveLeftInternalSizes: number[];
 	immersiveRightInternalSizes: number[];
 
+	/** 各辅助区域独立折叠状态 (top/bottom/left/right) */
+	collapsedRegions: Record<ImmersiveAuxiliaryRegion, boolean>;
+	/** 是否全局隐藏所有辅助区域 */
+	allRegionsHidden: boolean;
+
 	/** 数据仪表盘：是否显示总计时间 */
 	immersiveShowTotalTime: boolean;
 	/** 数据仪表盘：是否显示专注时间 */
@@ -179,8 +187,10 @@ export interface ImmersiveModeSettings {
 	immersiveNoteFontSize: number;
 	/** 布局持久化数据 (null 表示使用默认值) */
 	immersiveLayout: Record<string, number> | null;
-	/** 记忆参考文档的路径 */
+	/** 记忆参考文档的路径（向后兼容旧设置） */
 	lastReferenceFilePath?: string;
+	/** 各作品独立记忆的参考文档路径映射 (作品文件夹完整路径 -> 参考文档完整路径) */
+	workReferencePaths?: Record<string, string>;
 
 	/** 是否启用沉浸模式打字机居中与淡化功能 */
 	typewriterEnabled: boolean;
@@ -239,6 +249,8 @@ export interface AccurateCountSettings {
 	language: Locale | 'auto';
 	/** 字数统计方式 */
 	wordCountMethod: 'webnovel' | 'standard' | 'obsidian';
+	/** 是否在字数统计和纯净文本复制中包含脚注内容 */
+	includeFootnotes: boolean;
 	/** 默认目标字数 */
 	defaultGoal: number;
 	/** 今日目标字数（今日新增总字数目标） */
@@ -334,8 +346,23 @@ export interface AccurateCountSettings {
 	/** 设定文件夹名称（相对作品根目录，用于人物卡悬停） */
 	loreFolderName: string;
 
+	/** 系列公共设定子文件夹名称（相对设定文件夹，默认：系列） */
+	seriesLoreFolderName: string;
+
 	/** 设定速查悬浮卡片中子标题是否默认折叠 */
 	lorePopoverCollapse: boolean;
+
+	/** 设定卡片大预览总开关：开启后卡片展开按钮与悬停大预览功能可用 */
+	loreCardPreviewEnabled: boolean;
+
+	/** 设定看板卡片视图：悬停卡片时是否弹出大尺寸只读预览面板 */
+	loreCardHoverPreview: boolean;
+
+	/** 预览面板常驻：开启后仅在手动关闭（关闭按钮 / Esc / 点击面板外）时关闭，滚动与窗口缩放不再自动关闭 */
+	loreCardPreviewPersistent: boolean;
+
+	/** 预览面板同时常驻的数量上限 */
+	loreCardPreviewMaxCount: number;
 
 	/** 移动端是否启用设定悬浮/点击卡片 */
 	enableMobileLorePopover: boolean;
