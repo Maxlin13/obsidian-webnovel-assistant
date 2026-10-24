@@ -383,13 +383,14 @@ const NOVEL_INFO_LABELS = {
 		endDate: 'End Date',
 	},
 	'es': {
-		status: 'Estado',
-		synopsis: 'Sinopsis',
-		protagonist: 'Protagonista',
-		genre: 'Género',
-		wordGoal: 'Objetivo de palabras',
-		startDate: 'Fecha de inicio',
-		endDate: 'Fecha de finalización',
+        series: 'Serie',
+        status: 'Estado',
+        synopsis: 'Sinopsis',
+        protagonist: 'Protagonista',
+        genre: 'Género',
+        wordGoal: 'Objetivo de palabras',
+        startDate: 'Fecha de inicio',
+        endDate: 'Fecha de finalización',
 	},
 } as const;
 
@@ -686,6 +687,7 @@ const DEFAULT_NAMES = {
 		taskFileName: 'Tarea con límite de tiempo',
 		novelInfoFileName: 'Información de la novela',
 		loreFolderName: 'Lore',
+		seriesLoreFolderName: 'Series',
 		homepageWelcome: 'Bienvenido de nuevo a tu espacio creativo',
 	},
 } as const;
