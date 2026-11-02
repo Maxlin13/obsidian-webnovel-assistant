@@ -4,6 +4,7 @@ import type { WebNovelAssistantPlugin, SeriesLoreRenameResult } from '../types/p
 import { getDefaultFileName, getDefaultFileNameCandidates, getLoreLabel } from '../i18n/data-keys';
 import { findBookRoot, getCandidateNames, isCandidateSubpath } from '../utils/path';
 import { t } from '../i18n';
+import { trimBlankLines } from './LoreTemplateService';
 
 export interface LoreEntry {
 	file: TFile;
@@ -728,17 +729,6 @@ export class CharacterManager {
 	}
 
 	/**
-	 * 检查一个文件是否属于公共系列设定文件
-	 */
-	public isSeriesLoreFile(file: TFile): boolean {
-		if (file.extension !== "md") return false;
-		const parentPath = file.parent?.path || "";
-		const bookPath = this.getBookPathForFile(file);
-		if (!bookPath) return false;
-		return this.isSeriesLorePath(bookPath, parentPath);
-	}
-
-	/**
 	 * 查找并返回指定作品路径下的所有公共系列设定子文件夹（按优先级顺序返回）
 	 */
 	public findSeriesLoreFolders(bookPath: string): TFolder[] {
@@ -759,14 +749,6 @@ export class CharacterManager {
 			}
 		}
 		return results;
-	}
-
-	/**
-	 * 查找并返回指定作品路径下的公共系列设定子文件夹（首选匹配，支持多语言候选文件夹名）
-	 */
-	public findSeriesLoreFolder(bookPath: string): TFolder | null {
-		const folders = this.findSeriesLoreFolders(bookPath);
-		return folders.length > 0 ? folders[0] : null;
 	}
 
 	/**
@@ -1912,7 +1894,8 @@ export class CharacterManager {
 		loreType: string,
 		loreDescription: string,
 		loreRelations: Array<{ label: string; target: string }>,
-		targetFilePath?: string
+		targetFilePath?: string,
+		templateContent?: string
 	): Promise<boolean> {
 		let filePath: string;
 		let targetFile: TFile | null = null;
@@ -1977,6 +1960,14 @@ export class CharacterManager {
 		}
 		if (loreDescription.trim()) {
 			contentToAppend += `${loreDescription.trim()}\n`;
+		}
+
+		if (templateContent && templateContent.trim()) {
+			const trimmedTemplate = trimBlankLines(templateContent);
+			if (!contentToAppend.endsWith('\n\n')) {
+				contentToAppend += '\n';
+			}
+			contentToAppend += `${trimmedTemplate}\n`;
 		}
 
 		const validRelations = loreRelations.filter(r => r.label.trim() && r.target.trim());
