@@ -21,12 +21,14 @@ import type { FileEventManager } from '../services/FileEventManager';
 import type { ForeshadowingManager } from '../services/ForeshadowingManager';
 import type { TaskManager } from '../services/TaskManager';
 import type { TimelineManager } from '../services/TimelineManager';
+import type { ChapterReferenceService } from '../services/ChapterReferenceService';
 import type { RelationGraphManager } from '../services/RelationGraphManager';
 import type { TypographyManager } from '../services/TypographyManager';
 import type { ChapterMergeManager } from '../services/ChapterMergeManager';
 import type { ProofreadingManager } from '../services/ProofreadingManager';
 import type { WritingJourneyService } from '../services/WritingJourneyService';
 import type { ImmersiveReferenceManager } from '../services/ImmersiveReferenceManager';
+import type { ImmersiveManuscriptManager } from '../services/ImmersiveManuscriptManager';
 import type { NativeSnapshotService } from '../services/NativeSnapshotService';
 import type { ChapterSnapshotManager } from '../services/ChapterSnapshotManager';
 
@@ -67,12 +69,14 @@ export interface ServiceMap {
 	ForeshadowingManager: ForeshadowingManager;
 	TaskManager: TaskManager;
 	TimelineManager: TimelineManager;
+	ChapterReferenceService: ChapterReferenceService;
 	RelationGraphManager: RelationGraphManager;
 	TypographyManager: TypographyManager;
 	ChapterMergeManager: ChapterMergeManager;
 	ProofreadingManager: ProofreadingManager;
 	WritingJourneyService: WritingJourneyService;
 	ImmersiveReferenceManager: ImmersiveReferenceManager;
+	ImmersiveManuscriptManager: ImmersiveManuscriptManager;
 	NativeSnapshotService: NativeSnapshotService;
 	ChapterSnapshotManager: ChapterSnapshotManager;
 }

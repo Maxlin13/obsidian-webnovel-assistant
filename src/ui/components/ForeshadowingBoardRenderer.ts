@@ -1,4 +1,5 @@
-import { Notice, setIcon } from 'obsidian';
+import { showPluginNotice } from '../../services/PluginNoticeService';
+import { setIcon, setTooltip } from 'obsidian';
 import type { App, Component, TFile } from 'obsidian';
 import { ForeshadowingStatus, type ParsedForeshadowingEntry } from '../../types/foreshadowing';
 import { ForeshadowingRecoveryModal, type ForeshadowingRecoveryModalPlugin } from '../ForeshadowingModal';
@@ -9,6 +10,7 @@ import { ChapterSorter } from '../../services/ChapterSorter';
 import { smartLocateAndHighlight } from '../../utils/leaf';
 import type { ForeshadowingViewManager } from '../ForeshadowingView';
 import { createCardImportanceButton } from './CardImportanceButton';
+import { normalizeWorkbenchSearchText, resolveWorkbenchFilterTokens } from '../../services/WorkbenchFilterIndex';
 
 export type ForeshadowingBoardStatusManager = Pick<
 	ForeshadowingViewManager,
@@ -20,7 +22,7 @@ export interface ForeshadowingBoardPlugin extends ForeshadowingRecoveryModalPlug
 }
 
 export interface ForeshadowingFilterOptions {
-	query?: string;
+	query?: string | readonly string[];
 	selectedTags?: readonly string[] | ReadonlySet<string>;
 	onlyImportant?: boolean;
 }
@@ -32,7 +34,7 @@ export interface ForeshadowingBoardOptions {
 	container: HTMLElement;
 	entries: ParsedForeshadowingEntry[];
 	foreshadowingFile: TFile | null;
-	query: string;
+	query: string | readonly string[];
 	selectedTags?: readonly string[] | ReadonlySet<string>;
 	onlyImportant?: boolean;
 	currentBookPath: string;
@@ -45,8 +47,30 @@ export class ForeshadowingBoardRenderer {
 		options: ForeshadowingFilterOptions = {}
 	): ParsedForeshadowingEntry[] {
 		const { query = '', selectedTags, onlyImportant = false } = options;
-		const filterQuery = query.trim().toLowerCase();
 		const tags = selectedTags instanceof Set ? [...selectedTags] : [...(selectedTags ?? [])];
+		const normalizeText = typeof query === 'string'
+			? (text: string) => text.toLowerCase()
+			: normalizeWorkbenchSearchText;
+		const tokens = typeof query === 'string'
+			? [query.trim().toLowerCase()].filter(Boolean)
+			: resolveWorkbenchFilterTokens(query);
+
+		const matchesEntry = (entry: ParsedForeshadowingEntry, term: string): boolean => {
+			if (!term) return true;
+			// 匹配标题/说明
+			if (normalizeText(entry.description).includes(term)) return true;
+
+			// 匹配标签
+			if (entry.tags.some(t => normalizeText(t).includes(term))) return true;
+
+			// 匹配引用原文
+			if (entry.contents.some(c => normalizeText(c.text).includes(term) || (c.source && normalizeText(c.source).includes(term)))) return true;
+
+			// 匹配回收记录说明及章节
+			if (entry.recoveryLogs && entry.recoveryLogs.some(l => (l.note && normalizeText(l.note).includes(term)) || (l.quote && normalizeText(l.quote).includes(term)) || normalizeText(l.file).includes(term))) return true;
+
+			return false;
+		};
 
 		return entries.filter((entry) => {
 			if (onlyImportant && !entry.important) {
@@ -55,21 +79,7 @@ export class ForeshadowingBoardRenderer {
 			if (tags.length > 0 && !entry.tags.some(t => tags.includes(t))) {
 				return false;
 			}
-			if (!filterQuery) return true;
-
-			// 匹配标题/说明
-			if (entry.description.toLowerCase().includes(filterQuery)) return true;
-
-			// 匹配标签
-			if (entry.tags.some(t => t.toLowerCase().includes(filterQuery))) return true;
-
-			// 匹配引用原文
-			if (entry.contents.some(c => c.text.toLowerCase().includes(filterQuery) || (c.source && c.source.toLowerCase().includes(filterQuery)))) return true;
-
-			// 匹配回收记录说明及章节
-			if (entry.recoveryLogs && entry.recoveryLogs.some(l => (l.note && l.note.toLowerCase().includes(filterQuery)) || (l.quote && l.quote.toLowerCase().includes(filterQuery)) || l.file.toLowerCase().includes(filterQuery))) return true;
-
-			return false;
+			return tokens.every(token => matchesEntry(entry, token));
 		});
 	}
 
@@ -80,7 +90,10 @@ export class ForeshadowingBoardRenderer {
 
 		const tags = selectedTags instanceof Set ? [...selectedTags] : [...(selectedTags ?? [])];
 
-		const hasActiveFilter = Boolean(query.trim().length > 0 || tags.length > 0 || onlyImportant);
+		const hasActiveQuery = typeof query === 'string'
+			? query.trim().length > 0
+			: query.some(t => t.trim().length > 0);
+		const hasActiveFilter = Boolean(hasActiveQuery || tags.length > 0 || onlyImportant);
 		if (!foreshadowingFile || entries.length === 0) {
 			boardContainer.createDiv({
 				cls: 'wn-corkboard-empty-msg',
@@ -275,7 +288,7 @@ export class ForeshadowingBoardRenderer {
 		
 		const titleWrapper = line1.createDiv('wn-card-title-wrapper');
 		titleWrapper.createSpan({
-			cls: `wn-badge wn-foreshadowing-status-badge status-${entry.status}`,
+			cls: `wn-badge wn-foreshadowing-status-badge wn-status-${entry.status}`,
 			text: getForeshadowingStatusText(entry.status)
 		});
 		
@@ -283,11 +296,11 @@ export class ForeshadowingBoardRenderer {
 			cls: 'wn-card-description-title',
 			text: entry.description
 		});
-		titleSpan.title = t('common.jump-to-entry');
+		setTooltip(titleSpan, entry.description, { classes: ['wn-tooltip-left'] });
 		titleSpan.onclick = async (e) => {
 			e.stopPropagation();
 			if (!foreshadowingFile) {
-				new Notice(t('common.file-not-found', { name: t('common.default-foreshadowing-filename') }));
+				showPluginNotice(t('common.file-not-found', { name: t('common.default-foreshadowing-filename') }));
 				return;
 			}
 			const fileCache = app.metadataCache.getFileCache(foreshadowingFile);
@@ -333,7 +346,7 @@ export class ForeshadowingBoardRenderer {
 		const line2 = card.createDiv('wn-foreshadowing-card-line2');
 
 		// 左侧：步进器
-		const stepperEl = line2.createDiv('foreshadowing-stepper');
+		const stepperEl = line2.createDiv('wn-foreshadowing-stepper');
 		ForeshadowingBoardRenderer.renderStepperNodes(stepperEl, entry);
 
 		// 右侧：操作按钮组
@@ -360,7 +373,7 @@ export class ForeshadowingBoardRenderer {
 							} else {
 								await fm.markAsRecovered(foreshadowingFile, entry.description, recoveryFileNames, note, quote);
 							}
-							new Notice(t('notice.foreshadowing-recovered', { links: recoveryFileNames.join('、') }) || '回收变更已更新');
+							showPluginNotice(t('notice.foreshadowing-recovered', { links: recoveryFileNames.join('、') }) || '回收变更已更新');
 							reloadBoard();
 						})();
 					},
@@ -379,7 +392,7 @@ export class ForeshadowingBoardRenderer {
 					if (!fm) return;
 					const success = await fm.markAsDeprecated(foreshadowingFile, entry.description);
 					if (success) {
-						new Notice(t('status.deprecated') || '已标记废弃');
+						showPluginNotice(t('status.deprecated') || '已标记废弃');
 						reloadBoard();
 					}
 				})();
@@ -396,7 +409,7 @@ export class ForeshadowingBoardRenderer {
 					if (!fm) return;
 					const success = await fm.markAsPending(foreshadowingFile, entry.description);
 					if (success) {
-						new Notice(t('notice.status-updated', { status: getForeshadowingStatusText(ForeshadowingStatus.Pending) }) || '已恢复待回收');
+						showPluginNotice(t('notice.status-updated', { status: getForeshadowingStatusText(ForeshadowingStatus.Pending) }) || '已恢复待回收');
 						reloadBoard();
 					}
 				})();
@@ -425,7 +438,7 @@ export class ForeshadowingBoardRenderer {
 			
 			if (sourceChapterName) {
 				const chapterLink = sourceHeader.createSpan({
-					cls: 'wn-card-chapter-link clickable-link',
+					cls: 'wn-card-chapter-link wn-clickable-link',
 					text: `[[${ChapterSorter.extractWikilinkDisplay(sourceChapterName)}]]`
 				});
 
@@ -469,7 +482,7 @@ export class ForeshadowingBoardRenderer {
 				logRow.createSpan({ cls: `wn-log-tag-label mod-${log.stageType}`, text: tagLabel });
 
 				const logChapterLink = logRow.createSpan({
-					cls: 'wn-card-chapter-link clickable-link',
+					cls: 'wn-card-chapter-link wn-clickable-link',
 					text: `[[${ChapterSorter.extractWikilinkDisplay(log.file)}]]`
 				});
 
@@ -512,9 +525,9 @@ export class ForeshadowingBoardRenderer {
 
 		// 节点 1: 伏笔初始埋下节点 (首次标注)
 		const sourceNode = container.createDiv({
-			cls: `foreshadowing-step-item is-source${!isRecovered && !hasLogs && !hasLegacyRecovered ? ' is-current' : ''}`
+			cls: `wn-foreshadowing-step-item is-source${!isRecovered && !hasLogs && !hasLegacyRecovered ? ' is-current' : ''}`
 		});
-		const sourceDot = sourceNode.createDiv({ cls: 'foreshadowing-step-dot' });
+		const sourceDot = sourceNode.createDiv({ cls: 'wn-foreshadowing-step-dot' });
 		setIcon(sourceDot, 'bookmark');
 
 		const firstContent = entry.contents && entry.contents.length > 0 ? entry.contents[0] : null;
@@ -527,11 +540,11 @@ export class ForeshadowingBoardRenderer {
 		// 阶段/终结节点
 		if (hasLogs) {
 			logs.forEach((log, index) => {
-				container.createDiv({ cls: `foreshadowing-step-line ${log.stageType === 'final' ? 'is-final' : 'is-stage'}` });
+				container.createDiv({ cls: `wn-foreshadowing-step-line ${log.stageType === 'final' ? 'is-final' : 'is-stage'}` });
 
 				const isCurrent = !isRecovered && index === logs.length - 1 && log.stageType !== 'final';
-				const node = container.createDiv({ cls: `foreshadowing-step-item ${log.stageType === 'final' ? 'is-final' : 'is-stage'}${isCurrent ? ' is-current' : ''}` });
-				const dot = node.createDiv({ cls: 'foreshadowing-step-dot' });
+				const node = container.createDiv({ cls: `wn-foreshadowing-step-item ${log.stageType === 'final' ? 'is-final' : 'is-stage'}${isCurrent ? ' is-current' : ''}` });
+				const dot = node.createDiv({ cls: 'wn-foreshadowing-step-dot' });
 				setIcon(dot, 'circle');
 
 				const fileName = ChapterSorter.extractWikilinkDisplay(log.file);
@@ -540,9 +553,9 @@ export class ForeshadowingBoardRenderer {
 			});
 		} else if (hasLegacyRecovered) {
 			entry.recoveryFiles!.forEach((file, index) => {
-				container.createDiv({ cls: 'foreshadowing-step-line is-final' });
-				const node = container.createDiv({ cls: 'foreshadowing-step-item is-final' });
-				const dot = node.createDiv({ cls: 'foreshadowing-step-dot' });
+				container.createDiv({ cls: 'wn-foreshadowing-step-line is-final' });
+				const node = container.createDiv({ cls: 'wn-foreshadowing-step-item is-final' });
+				const dot = node.createDiv({ cls: 'wn-foreshadowing-step-dot' });
 				setIcon(dot, 'circle');
 				const fileName = ChapterSorter.extractWikilinkDisplay(file);
 				const time = entry.recoveredAts && entry.recoveredAts[index] ? entry.recoveredAts[index] : '';
@@ -552,9 +565,9 @@ export class ForeshadowingBoardRenderer {
 
 		// 末尾待完成节点（若未彻底回收）
 		if (entry.status !== ForeshadowingStatus.Recovered) {
-			container.createDiv({ cls: 'foreshadowing-step-line is-pending-tail' });
-			const tailNode = container.createDiv({ cls: 'foreshadowing-step-item is-pending-tail' });
-			const tailDot = tailNode.createDiv({ cls: 'foreshadowing-step-dot' });
+			container.createDiv({ cls: 'wn-foreshadowing-step-line is-pending-tail' });
+			const tailNode = container.createDiv({ cls: 'wn-foreshadowing-step-item is-pending-tail' });
+			const tailDot = tailNode.createDiv({ cls: 'wn-foreshadowing-step-dot' });
 			setIcon(tailDot, 'circle');
 			tailNode.title = t('common.mark-final-recovered') || '待彻底回收';
 		}
@@ -577,7 +590,7 @@ export class ForeshadowingBoardRenderer {
 		const file = ChapterSorter.resolveChapterFile(app, plugin, currentBookPath, chapterName);
 
 		if (!file) {
-			new Notice(t('corkboard.lore-not-found') || `未找到章节「${ChapterSorter.extractWikilinkDisplay(chapterName)}」`);
+			showPluginNotice(t('corkboard.lore-not-found') || `未找到章节「${ChapterSorter.extractWikilinkDisplay(chapterName)}」`);
 			return;
 		}
 

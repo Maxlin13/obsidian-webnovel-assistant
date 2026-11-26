@@ -1,7 +1,9 @@
+import { showPluginNotice } from './src/services/PluginNoticeService';
 import type { App, PluginManifest } from 'obsidian';
-import { Plugin, TFile, TFolder, Notice, MarkdownView, MarkdownRenderChild, type MarkdownPostProcessorContext, Vault, type TAbstractFile } from 'obsidian';
+import { Plugin, TFile, TFolder, MarkdownView, type MarkdownPostProcessorContext, Vault, type TAbstractFile } from 'obsidian';
 import type { AccurateCountSettings } from './src/types/settings';
 import type { WebNovelAssistantPlugin, SeriesLoreRenameResult } from './src/types/plugin';
+import { VIEW_TYPES } from './src/constants';
 import { isDesktop } from './src/utils';
 import { getDefaultFileNameCandidates, type DefaultFileNameKey } from './src/i18n/data-keys';
 import type { CacheManager } from './src/services/CacheManager';
@@ -25,10 +27,12 @@ import { Logger } from './src/utils/Logger';
 
 import type { TaskManager } from './src/services/TaskManager';
 import type { TimelineManager } from './src/services/TimelineManager';
+import type { ChapterReferenceService } from './src/services/ChapterReferenceService';
 import type { RelationGraphManager } from './src/services/RelationGraphManager';
 import { ObsHtmlBuilder } from './src/services/ObsHtmlBuilder';
 import type { ImmersiveModeManager } from './src/ui/ImmersiveModeManager';
 import type { ImmersiveReferenceManager } from './src/services/ImmersiveReferenceManager';
+import type { ImmersiveManuscriptManager } from './src/services/ImmersiveManuscriptManager';
 import type { HomepageManager } from './src/services/HomepageManager';
 import type { StatisticsManager } from './src/services/StatisticsManager';
 import type { StickyNoteDataManager } from './src/services/StickyNoteDataManager';
@@ -48,13 +52,15 @@ import { createWordCountGutter, forceWordCountGutterUpdate } from './src/editor/
 import type { WorkerManager } from './src/services/WorkerManager';
 import type { MarkdownPostProcessor } from './src/services/MarkdownPostProcessor';
 import type { FileEventManager } from './src/services/FileEventManager';
-import { HomepageRenderer } from './src/ui/components/HomepageRenderer';
+import { HomepageRenderer, HomepageRenderChild } from './src/ui/components/HomepageRenderer';
 import type { CharacterManager } from './src/services/CharacterManager';
 import { t } from './src/i18n';
 
 import { buildCharacterHoverExtension } from './src/editor/CharacterHoverExtension';
 import { createTypewriterExtension } from './src/editor/TypewriterExtension';
 import { buildProofreadingExtension } from './src/editor/ProofreadingExtension';
+import { buildChapterReferenceExtension } from './src/editor/ChapterReferenceExtension';
+import { createTypographyImeIndentFixExtension } from './src/editor/TypographyImeIndentFixExtension';
 import { AnnotateDictModal } from './src/ui/AnnotateDictModal';
 import { isSelectionEligibleForAnnotate } from './src/utils/proofreadingHelpers';
 import type { LoreSyncService } from './src/services/LoreSyncService';
@@ -117,6 +123,7 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 	get stickyNoteManager(): StickyNoteDataManager { return this.services.get('StickyNoteDataManager'); }
 	get immersiveModeManager(): ImmersiveModeManager { return this.services.get('ImmersiveModeManager'); }
 	get immersiveReferenceManager(): ImmersiveReferenceManager { return this.services.get('ImmersiveReferenceManager'); }
+	get immersiveManuscriptManager(): ImmersiveManuscriptManager { return this.services.get('ImmersiveManuscriptManager'); }
 	get homepageManager(): HomepageManager { return this.services.get('HomepageManager'); }
 	get commandManager(): CommandManager { return this.services.get('CommandManager'); }
 	get viewManager(): ViewManager { return this.services.get('ViewManager'); }
@@ -124,6 +131,7 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 	get loreSyncService(): LoreSyncService { return this.services.get('LoreSyncService'); }
 	get characterManager(): CharacterManager { return this.services.get('CharacterManager'); }
 	get timelineManager(): TimelineManager { return this.services.get('TimelineManager'); }
+	get chapterReferenceService(): ChapterReferenceService { return this.services.get('ChapterReferenceService'); }
 	get relationGraphManager(): RelationGraphManager { return this.services.get('RelationGraphManager'); }
 	get typographyManager(): TypographyManager { return this.services.get('TypographyManager'); }
 	get chapterMergeManager(): ChapterMergeManager { return this.services.get('ChapterMergeManager'); }
@@ -164,8 +172,9 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 
 		this.workerManager.postMessage('start');
 		this.editorTracker.updateWordCount();
+		this.mobileFloatingStats?.updateTimerUI();
 		this.refreshStatusViews();
-		new Notice(t('notice.tracking-started'));
+		showPluginNotice(t('notice.tracking-started'));
 	}
 
 	/**
@@ -176,21 +185,22 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 		this.isTracking = false;
 		this.workerManager.postMessage('stop');
 		this.editorTracker.updateWordCount();
+		this.mobileFloatingStats?.updateTimerUI();
 		this.refreshStatusViews();
-		new Notice(t('notice.tracking-stopped'));
+		showPluginNotice(t('notice.tracking-stopped'));
 	}
 
 
 	public setupHomepage(): void {
-		// 创作主页动态渲染：6 个 Obsidian 专用代码块处理器
+		const homepageManager = this.homepageManager;
 		const renderer = new HomepageRenderer(this.app, this);
 
 		if (this.settings.enableHomepage) {
 			this.app.workspace.onLayoutReady(async () => {
-
-
+				if (this.isUnloading) return;
 				try {
-					await this.homepageManager.ensureHomepageExists();
+					await homepageManager.ensureHomepageExists();
+					if (this.isUnloading) return;
 
 					// 如果开启了启动时自动打开主页
 					if (this.settings.openHomepageOnStartup) {
@@ -207,6 +217,7 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 									const leaf = this.app.workspace.getLeaf(true); // 强制在新标签页打开主页
 									if (leaf) {
 										await leaf.openFile(file);
+										if (this.isUnloading) return;
 										this.app.workspace.setActiveLeaf(leaf, { focus: true });
 									}
 								}
@@ -231,32 +242,12 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 		};
 
 		this.registerMarkdownCodeBlockProcessor('webnovel-homepage', async (source, el, ctx) => {
-			if (!isHomepage(ctx)) return;
+			if (this.isUnloading || !isHomepage(ctx)) return;
 
-			const component = new MarkdownRenderChild(el);
-			ctx.addChild(component);
-
-			component.onload = () => {
-				el.classList.add('webnovel-homepage-root');
-				const leafContent = el.closest('.workspace-leaf-content');
-				if (leafContent) leafContent.classList.add('is-webnovel-homepage');
-			};
-
-			component.onunload = () => {
-				const leafContent = el.closest('.workspace-leaf-content');
-				if (leafContent) leafContent.classList.remove('is-webnovel-homepage');
-				const VIEW_OBS_KEY = '__webnovel_homepage_resize_obs__';
-				const viewDom = el.closest('.markdown-source-view') || el.closest('.markdown-preview-view');
-				if (viewDom) {
-					const anyView = viewDom as unknown as Record<string, ResizeObserver | undefined>;
-					if (anyView[VIEW_OBS_KEY]) {
-						anyView[VIEW_OBS_KEY].disconnect();
-						delete anyView[VIEW_OBS_KEY];
-					}
-				}
-			};
-
-			await renderer.renderHomepage(el);
+			const child = new HomepageRenderChild(el, renderer, () => homepageManager.unregisterRenderChild(child));
+			homepageManager.registerRenderChild(child);
+			ctx.addChild(child);
+			await child.render();
 		});
 
 	}
@@ -268,13 +259,14 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 	public async loadFloatingNotes() {
 		// 所有平台都需要先加载便签数据，移动端/平板端由侧面板使用这些数据。
 		const notes = await this.stickyNoteManager.loadNotes();
+		if (this.isUnloading) return;
 
 		// 仅在桌面端创建浮动便签，移动端/平板端不渲染悬浮便签。
 		if (!isDesktop()) return;
 
 		// 清除可能残留的便签 DOM（如插件上次未正常卸载）
-		activeDocument.body.querySelectorAll('.my-floating-sticky-note').forEach(el => el.remove());
-		this.app.workspace.containerEl?.querySelectorAll('.my-floating-sticky-note').forEach(el => el.remove());
+		activeDocument.body.querySelectorAll('.wn-my-floating-sticky-note').forEach(el => el.remove());
+		this.app.workspace.containerEl?.querySelectorAll('.wn-my-floating-sticky-note').forEach(el => el.remove());
 		this.activeNotes = [];
 
 		for (const noteState of notes) {
@@ -305,8 +297,8 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 		// 如果在移动端调用（如通过命令），由于交互限制，仅给予提示或在沉浸模式中处理
 		if (!isDesktop()) {
 			// 在沉浸模式中创建是允许的，因为它会渲染到辅助面板视图中
-			if (!activeDocument.body.classList.contains('immersive-mode-active')) {
-				new Notice(t('notice.floating-notes-desktop-only'));
+			if (!activeDocument.body.classList.contains('wn-immersive-mode-active')) {
+				showPluginNotice(t('notice.floating-notes-desktop-only'));
 				return;
 			}
 		}
@@ -315,7 +307,7 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 		note.load();
 
 		// 如果处于沉浸模式，立即刷新便签列表视图
-		if (activeDocument.body.classList.contains('immersive-mode-active')) {
+		if (activeDocument.body.classList.contains('wn-immersive-mode-active')) {
 			// 给一点额外时间让设置/文件持久化完成
 			this.stickyNoteManager?.scheduleRefresh();
 		}
@@ -339,10 +331,10 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 		await this.saveSettings();
 		if (this.settings.showFloatingNotes) {
 			activeDocument.body.classList.remove('webnovel-notes-hidden');
-			new Notice(t('notice.floating-notes-shown'));
+			showPluginNotice(t('notice.floating-notes-shown'));
 		} else {
 			activeDocument.body.classList.add('webnovel-notes-hidden');
-			new Notice(t('notice.floating-notes-hidden'));
+			showPluginNotice(t('notice.floating-notes-hidden'));
 		}
 	}
 
@@ -365,12 +357,9 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 		this.addRibbonIcon('laptop', t('command.toggle-workbench-view'), () => {
 			void this.toggleWorkbenchView();
 		});
-
-		if (isDesktop()) {
-			this.addRibbonIcon('expand', t('command.toggle-immersive-mode'), () => {
-				void this.immersiveModeManager.toggleImmersiveMode();
-			});
-		}
+		this.addRibbonIcon('expand', t('command.toggle-immersive-mode'), () => {
+			void this.immersiveModeManager.toggleImmersiveMode();
+		});
 	}
 
 	public registerSettingsTab(): void {
@@ -407,6 +396,8 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 		this.registerEditorExtension(selectionCountTooltipExtension(this));
 		this.registerEditorExtension(createTypewriterExtension(this));
 		this.registerEditorExtension(buildProofreadingExtension(this.app, this));
+		this.registerEditorExtension(buildChapterReferenceExtension(this.app, this));
+		this.registerEditorExtension(createTypographyImeIndentFixExtension(this));
 	}
 
 	public registerEditorContextMenu(): void {
@@ -423,7 +414,7 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 								if (bookPath) {
 									new AddLoreModal(this.app, this, selection.trim(), bookPath).open();
 								} else {
-									new Notice(t('notice.add-to-lore-failed'));
+									showPluginNotice(t('notice.add-to-lore-failed'));
 								}
 							});
 					});
@@ -447,7 +438,7 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 									await this.proofreadingManager.prepareDictionaryForEditing();
 									new AnnotateDictModal(this.app, this, selection.trim()).open();
 								} catch {
-									new Notice(t('notice.proofreading-prepare-failed'));
+									showPluginNotice(t('notice.proofreading-prepare-failed'));
 								}
 							});
 					});
@@ -471,12 +462,14 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 	/**
 	 * 高性能递归获取 Vault 中所有 Markdown 文件（替代原生的 app.vault.getMarkdownFiles 以规避审查警告并提速）
 	 */
-	getVaultMarkdownFiles(): TFile[] {
+	getVaultMarkdownFiles(onFolder?: (folder: TFolder) => void): TFile[] {
 		const root = this.app.vault.getRoot();
 		const files: TFile[] = [];
 		Vault.recurseChildren(root, (file: TAbstractFile) => {
 			if (file instanceof TFile && file.extension === 'md') {
 				files.push(file);
+			} else if (file instanceof TFolder && onFolder) {
+				onFolder(file);
 			}
 		});
 		return files;
@@ -485,33 +478,33 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 	/**
 	 * 获取当前工作区跟踪的所有 Markdown 文件
 	 * @param includeLore 是否包含设定/Lore 文件夹内的文件（默认 false，供字数统计与章节列表使用；为 true 时供 CharacterManager 设定解析使用）
+	 * @param onFolder 可选文件夹遍历回调（供 CharacterManager 启动时一次性收集候选目录）
 	 */
-	getTrackedMarkdownFiles(includeLore: boolean = false): TFile[] {
+	getTrackedMarkdownFiles(includeLore: boolean = false, onFolder?: (folder: TFolder) => void): TFile[] {
 		const workspaceFolders = this.settings.workspaceFolders || [];
 		if (workspaceFolders.length === 0) {
-			const allFiles = this.getVaultMarkdownFiles();
+			const allFiles = this.getVaultMarkdownFiles(onFolder);
 			return includeLore ? allFiles : allFiles.filter(f => this.cacheManager.isEligibleForChapterList(f));
 		}
 
 		const workspaceFiles: TFile[] = [];
 		const seenPaths = new Set<string>();
-		for (const wp of workspaceFolders) {
-			const folder = this.app.vault.getAbstractFileByPath(wp);
-			if (folder instanceof TFolder) {
-				Vault.recurseChildren(folder, (file: TAbstractFile) => {
-					if (file instanceof TFile && file.extension === 'md' && !seenPaths.has(file.path)) {
-						if (includeLore || this.cacheManager.isEligibleForChapterList(file)) {
-							seenPaths.add(file.path);
-							workspaceFiles.push(file);
-						}
-					}
-				});
-			} else if (folder instanceof TFile && folder.extension === 'md' && !seenPaths.has(folder.path)) {
-				if (includeLore || this.cacheManager.isEligibleForChapterList(folder)) {
-					seenPaths.add(folder.path);
-					workspaceFiles.push(folder);
-				}
+		const visit = (entry: TAbstractFile) => {
+			if (seenPaths.has(entry.path)) return;
+			seenPaths.add(entry.path);
+			if (entry instanceof TFolder) {
+				if (!entry.isRoot()) onFolder?.(entry);
+				for (const child of entry.children) visit(child);
+			} else if (entry instanceof TFile && entry.extension === 'md' &&
+				(includeLore || this.cacheManager.isEligibleForChapterList(entry))) {
+				workspaceFiles.push(entry);
 			}
+		};
+		for (const workspacePath of workspaceFolders) {
+			const path = workspacePath.replace(/^\/+|\/+$/g, '');
+			const target = path ? (this.app.vault.getAbstractFileByPath(path) ?? this.app.vault.getAbstractFileByPath(path + ".md"))
+				: this.app.vault.getRoot();
+			if (target) visit(target);
 		}
 		return workspaceFiles;
 	}
@@ -568,6 +561,7 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 
 
 	async saveSettings() {
+		this.services.getOptional('ChapterReferenceService')?.refreshSettings();
 		await this.settingsManager.saveSettings();
 	}
 
@@ -713,7 +707,10 @@ export default class AccurateChineseCountPlugin extends Plugin implements WebNov
 
 
 	refreshStatusViews(includeChart = false, immediate = false) {
-		const leaves = this.app.workspace.getLeavesOfType(STATUS_VIEW_TYPE);
+		const leaves = [
+			...this.app.workspace.getLeavesOfType(STATUS_VIEW_TYPE),
+			...this.app.workspace.getLeavesOfType(VIEW_TYPES.IMMERSIVE_CHAPTER_STATUS)
+		];
 		for (const leaf of leaves) {
 			if (leaf.view instanceof WritingStatusView) {
 				void leaf.view.updateData(immediate, includeChart);

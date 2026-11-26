@@ -1,12 +1,34 @@
 import type { App, EventRef } from 'obsidian';
 import { MarkdownView, setIcon, TFile } from 'obsidian';
 import type { NativeSnapshotService, NativeSnapshotMeta } from '../services/NativeSnapshotService';
-import { getChapterSnapshotScopes } from '../services/NativeSnapshotService';
+import { buildChapterHistoryIndex, getChapterSnapshotScopes } from '../services/NativeSnapshotService';
 import type { ChapterSnapshotRef, WritingJourneyEvent } from '../types/writingJourney';
 import { ChapterDiffEngine, isFormattingOnlyRow, type ChapterDiffResult, type AlignedDiffRow } from '../services/ChapterDiffEngine';
+import {
+	ChapterSnapshotReplayController,
+	getReplayTextChanges,
+	type ReplayFrameData,
+	type ReplaySpeed,
+	type ReplayState
+} from '../services/ChapterSnapshotReplayController';
 import { getCorkboardStatusText } from '../i18n/data-keys';
 import { t } from '../i18n';
 import { Logger } from '../utils/Logger';
+
+export interface ChapterSnapshotReplayActionRequest {
+	readonly meta: NativeSnapshotMeta;
+	readonly scope: { readonly deviceId: string; readonly dbName: string };
+	readonly snapshotRef: ChapterSnapshotRef | null;
+	readonly targetFile: TFile | null;
+	readonly targetPath: string;
+	readonly exportDir: string;
+	readonly isLostIdentityAmbiguous: boolean;
+	readonly ownerDocument: Document;
+	readonly isValid: () => boolean;
+	readonly onConfirmationOpen?: (cancelFn: () => void) => void;
+	readonly onConfirmationClose?: () => void;
+	readonly onRestored?: (file: TFile) => void;
+}
 
 export interface ChapterSnapshotPanelOptions {
 	app: App;
@@ -22,6 +44,8 @@ export interface ChapterSnapshotPanelOptions {
 	sourceEditor?: MarkdownView | null;
 	allJourneyEvents?: readonly WritingJourneyEvent[];
 	onClose: () => void;
+	onExportReplaySnapshot?: (request: ChapterSnapshotReplayActionRequest) => Promise<void>;
+	onRestoreReplaySnapshot?: (request: ChapterSnapshotReplayActionRequest) => Promise<void>;
 }
 
 interface CachedSnapshotEntry {
@@ -31,6 +55,13 @@ interface CachedSnapshotEntry {
 	dbName: string;
 	path: string;
 	ts: number;
+}
+
+interface ReplayViewportAnchor {
+	index: number;
+	rightOffset: number;
+	node: Text;
+	nodeOffset: number;
 }
 
 export class ChapterSnapshotPanel {
@@ -60,6 +91,30 @@ export class ChapterSnapshotPanel {
 	private onlyDifferencesBtnEl: HTMLButtonElement | null = null;
 	private previousDiffBtnEl: HTMLButtonElement | null = null;
 	private nextDiffBtnEl: HTMLButtonElement | null = null;
+	private isReplayActive = false;
+	private replayController: ChapterSnapshotReplayController | null = null;
+	private replayEntryBtnEl: HTMLButtonElement | null = null;
+	private replayPlayBtnEl: HTMLButtonElement | null = null;
+	private replayPrevBtnEl: HTMLButtonElement | null = null;
+	private replayNextBtnEl: HTMLButtonElement | null = null;
+	private replayScrubberEl: HTMLInputElement | null = null;
+	private replayInfoEl: HTMLElement | null = null;
+	private replaySpeedBtns: HTMLButtonElement[] = [];
+	private replayExportBtnEl: HTMLButtonElement | null = null;
+	private replayRestoreBtnEl: HTMLButtonElement | null = null;
+	private onExportReplaySnapshotCallback?: (request: ChapterSnapshotReplayActionRequest) => Promise<void>;
+	private onRestoreReplaySnapshotCallback?: (request: ChapterSnapshotReplayActionRequest) => Promise<void>;
+	private committedReplayFrameMeta: NativeSnapshotMeta | null = null;
+	private committedReplayFrameIndex = -1;
+	private latestReplayState: ReplayState | null = null;
+	private isReplayActionPending = false;
+	private replayActionGeneration = 0;
+	private activeReplayModalCancel: (() => void) | null = null;
+	private trackedDeletedPath: string | null = null;
+	private isLostIdentityAmbiguous = false;
+	private bannerTextEl: HTMLElement | null = null;
+	private savedComparisonState: { leftMode: 'current' | number | null; rightMode: 'current' | number } | null = null;
+	private replayAnchor: ReplayViewportAnchor | null = null;
 	private onlyDifferences = false;
 	private onlyPhoneDifferences = true;
 	private isPhonePortrait = false;
@@ -136,6 +191,9 @@ export class ChapterSnapshotPanel {
 		this.sourceEditor = options.sourceEditor ?? null;
 		this.journeyEventId = options.journeyEvent?.id;
 		this.onCloseCallback = options.onClose;
+		this.onExportReplaySnapshotCallback = options.onExportReplaySnapshot;
+		this.onRestoreReplaySnapshotCallback = options.onRestoreReplaySnapshot;
+		this.refreshLostIdentityState();
 
 		if (options.journeyEvent) {
 			if (options.journeyEvent.type === 'chapter.status_changed') {
@@ -164,6 +222,7 @@ export class ChapterSnapshotPanel {
 		this.boundPointerMove = this.onPointerMove.bind(this);
 		this.boundPointerUp = this.onPointerUp.bind(this);
 		this.boundCompStart = (e: CompositionEvent) => {
+			if (this.isReplayActive) return;
 			const target = e.target as Node | null;
 			if (this.hasCurrentSide() && this.isEventInBoundEditor(target)) {
 				this.isComposing = true;
@@ -172,6 +231,7 @@ export class ChapterSnapshotPanel {
 			}
 		};
 		this.boundCompEnd = (e: CompositionEvent) => {
+			if (this.isReplayActive) return;
 			const target = e.target as Node | null;
 			if (this.isEventInBoundEditor(target)) {
 				this.isComposing = false;
@@ -208,6 +268,7 @@ export class ChapterSnapshotPanel {
 		this.bodyEl = this.panelEl.createDiv('wn-snapshot-body');
 		this.buildBanner();
 		this.buildToolbar();
+		this.buildReplayToolbar();
 		this.diffContainerEl = this.bodyEl.createDiv('wn-snapshot-diff-content');
 
 		this.orientationQuery = this.win.matchMedia?.('(orientation: portrait)') ?? null;
@@ -252,7 +313,7 @@ export class ChapterSnapshotPanel {
 
 		// 监听 editor-change 事件（500ms 停顿刷新，不抢焦点）
 		this.editorChangeRef = this.app.workspace.on('editor-change', (editor, info) => {
-			if (this.isDestroyed || !this.hasCurrentSide() || !this.chapterFile || info?.file !== this.chapterFile) return;
+			if (this.isDestroyed || this.isReplayActive || !this.hasCurrentSide() || !this.chapterFile || info?.file !== this.chapterFile) return;
 			if (this.sourceEditor && editor !== this.sourceEditor.editor) return;
 			if (!this.sourceEditor && info instanceof MarkdownView && info.containerEl.ownerDocument !== this.doc) return;
 
@@ -266,7 +327,7 @@ export class ChapterSnapshotPanel {
 
 		// 监听 vault 事件
 		this.vaultModifyRef = this.app.vault.on?.('modify', (file) => {
-			if (this.isDestroyed) return;
+			if (this.isDestroyed || this.isReplayActive) return;
 			if (file === this.chapterFile && this.resolveCurrentEditorText() === null && (this.leftMode === 'current' || this.rightMode === 'current')) {
 				void this.loadAndRenderDiff();
 			}
@@ -276,6 +337,7 @@ export class ChapterSnapshotPanel {
 			if (this.isDestroyed) return;
 			if (file === this.chapterFile && file instanceof TFile) {
 				this.chapterTitle = file.basename;
+				this.chapterPath = file.path;
 				const chapterSpan = this.panelEl.querySelector('.wn-snapshot-chapter-name');
 				if (chapterSpan) {
 					chapterSpan.setText(`(${this.chapterTitle})`);
@@ -286,6 +348,10 @@ export class ChapterSnapshotPanel {
 		this.vaultDeleteRef = this.app.vault.on?.('delete', (file) => {
 			if (this.isDestroyed) return;
 			if (file === this.chapterFile) {
+				const lastPath = file instanceof TFile && file.path ? file.path : this.chapterPath;
+				this.chapterPath = lastPath;
+				this.trackedDeletedPath = lastPath;
+				this.isLostIdentityAmbiguous = false;
 				this.chapterFile = null;
 				this.sourceEditor = null;
 				if (this.leftMode === 'current' && typeof this.rightMode === 'number') this.leftMode = this.rightMode;
@@ -293,6 +359,10 @@ export class ChapterSnapshotPanel {
 				this.cachedLeftSnapshot = null;
 				this.cachedRightSnapshot = null;
 				this.diffResult = null;
+				if (this.isReplayActive) {
+					this.updateReplayControlStates();
+					return;
+				}
 				this.renderGeneration = (this.renderGeneration ?? 0) + 1;
 				this.populateDropdowns();
 				void this.loadAndRenderDiff();
@@ -391,8 +461,8 @@ export class ChapterSnapshotPanel {
 		const banner = this.bodyEl.createDiv('wn-snapshot-banner');
 		const bannerIcon = banner.createSpan('wn-snapshot-banner-icon');
 		setIcon(bannerIcon, 'info');
-		const bannerText = banner.createSpan('wn-snapshot-banner-text');
-		bannerText.setText(t('snapshot.banner-local-retention'));
+		this.bannerTextEl = banner.createSpan('wn-snapshot-banner-text');
+		this.bannerTextEl.setText(t('snapshot.banner-local-retention'));
 	}
 
 	private buildToolbar(): void {
@@ -508,6 +578,480 @@ export class ChapterSnapshotPanel {
 		this.nextDiffBtnEl = nextBtn;
 		nextBtn.disabled = true;
 		nextBtn.onclick = () => this.navigateDiff(1);
+
+		// 回放模式入口（文字按钮）
+		this.replayEntryBtnEl = actionsGroup.createEl('button', {
+			cls: 'wn-snapshot-replay-entry',
+			text: t('snapshot.replay-entry')
+		});
+		this.replayEntryBtnEl.disabled = true;
+		this.replayEntryBtnEl.onclick = () => {
+			void this.enterReplayMode();
+		};
+	}
+
+	private buildReplayToolbar(): void {
+		const replayToolbar = this.bodyEl.createDiv('wn-snapshot-replay-toolbar');
+
+		// 返回对比按钮
+		const backBtn = replayToolbar.createEl('button', {
+			cls: 'wn-snapshot-replay-back-btn',
+			text: t('snapshot.replay-back')
+		});
+		backBtn.onclick = () => {
+			void this.exitReplayMode();
+		};
+
+		// 播放 / 暂停
+		this.replayPlayBtnEl = replayToolbar.createEl('button', {
+			cls: 'wn-snapshot-replay-play-btn',
+			text: t('snapshot.replay-play')
+		});
+		this.replayPlayBtnEl.onclick = () => {
+			if (this.isReplayActionPending) return;
+			if (this.replayController?.isPlaying) {
+				this.replayController.pause();
+			} else {
+				void this.replayController?.play();
+			}
+		};
+
+		// 步进控制组
+		const navGroup = replayToolbar.createDiv('wn-snapshot-replay-nav-group');
+		this.replayPrevBtnEl = navGroup.createEl('button', {
+			cls: 'wn-snapshot-replay-prev-btn',
+			text: t('snapshot.replay-prev')
+		});
+		this.replayPrevBtnEl.onclick = () => {
+			if (this.isReplayActionPending) return;
+			void this.replayController?.step(-1);
+		};
+
+		this.replayNextBtnEl = navGroup.createEl('button', {
+			cls: 'wn-snapshot-replay-next-btn',
+			text: t('snapshot.replay-next')
+		});
+		this.replayNextBtnEl.onclick = () => {
+			if (this.isReplayActionPending) return;
+			void this.replayController?.step(1);
+		};
+
+		// 进度条与版本信息
+		const scrubberGroup = replayToolbar.createDiv('wn-snapshot-replay-scrubber-group');
+		this.replayScrubberEl = scrubberGroup.createEl('input', {
+			cls: 'wn-snapshot-replay-scrubber',
+			type: 'range'
+		});
+		this.replayScrubberEl.setAttribute('aria-label', t('snapshot.replay-position'));
+		this.replayScrubberEl.min = '0';
+		this.replayScrubberEl.max = '0';
+		this.replayScrubberEl.value = '0';
+		this.replayScrubberEl.oninput = () => {
+			if (this.isReplayActionPending) return;
+			const val = parseInt(this.replayScrubberEl?.value ?? '0', 10);
+			if (!isNaN(val)) void this.replayController?.seek(val);
+		};
+
+		this.replayInfoEl = scrubberGroup.createSpan('wn-snapshot-replay-info');
+		this.replayInfoEl.setText('0 / 0');
+
+		// 倍速控制组
+		const speedGroup = replayToolbar.createDiv('wn-snapshot-replay-speed-group');
+		const speeds: ReplaySpeed[] = [1, 3, 5];
+		this.replaySpeedBtns = speeds.map((spd) => {
+			const btn = speedGroup.createEl('button', {
+				cls: `wn-snapshot-replay-speed-btn${spd === 1 ? ' is-active' : ''}`,
+				text: `${spd}x`
+			});
+			btn?.setAttribute?.('aria-label', `${spd}x ${t('snapshot.replay-speed')}`);
+			btn?.setAttribute?.('aria-pressed', String(spd === 1));
+			btn.onclick = () => {
+				if (this.isReplayActionPending) return;
+				this.replayController?.setSpeed(spd);
+			};
+			return btn;
+		});
+
+		// 导出与恢复操作组（文字按钮）
+		const actionGroup = replayToolbar.createDiv('wn-snapshot-replay-action-group');
+		this.replayExportBtnEl = actionGroup.createEl('button', {
+			cls: 'wn-snapshot-replay-export-btn',
+			text: t('snapshot.replay-export')
+		});
+		this.replayExportBtnEl.disabled = true;
+		this.replayExportBtnEl.onclick = () => {
+			void this.triggerReplayAction('export');
+		};
+
+		this.replayRestoreBtnEl = actionGroup.createEl('button', {
+			cls: 'wn-snapshot-replay-restore-btn',
+			text: t('snapshot.replay-restore')
+		});
+		this.replayRestoreBtnEl.disabled = true;
+		this.replayRestoreBtnEl.onclick = () => {
+			void this.triggerReplayAction('restore');
+		};
+	}
+
+	private refreshLostIdentityState(): void {
+		if (this.chapterFile) {
+			this.trackedDeletedPath = null;
+			this.isLostIdentityAmbiguous = false;
+			return;
+		}
+		if (this.journeyEventId) {
+			const identity = buildChapterHistoryIndex(this.allJourneyEvents).get(this.journeyEventId);
+			if (identity && identity.deleted) {
+				this.trackedDeletedPath = identity.path;
+				this.isLostIdentityAmbiguous = false;
+				return;
+			}
+		}
+		this.trackedDeletedPath = null;
+		this.isLostIdentityAmbiguous = true;
+	}
+
+	private cancelPendingReplayAction(): void {
+		this.replayActionGeneration++;
+		this.isReplayActionPending = false;
+		const cancelModal = this.activeReplayModalCancel;
+		this.activeReplayModalCancel = null;
+		cancelModal?.();
+	}
+
+	private getParentDir(filePath: string): string {
+		const idx = filePath.lastIndexOf('/');
+		return idx > 0 ? filePath.slice(0, idx) : '';
+	}
+
+	private updateReplayControlStates(): void {
+		const state = this.latestReplayState;
+		const locked = this.isReplayActionPending;
+
+		if (this.replayPlayBtnEl) {
+			this.replayPlayBtnEl.setText(state?.isPlaying ? t('snapshot.replay-pause') : t('snapshot.replay-play'));
+			this.replayPlayBtnEl.disabled = locked || !state || state.total <= 1;
+		}
+
+		if (this.replayPrevBtnEl) {
+			this.replayPrevBtnEl.disabled = locked || !state || state.currentIndex <= 0;
+		}
+
+		if (this.replayNextBtnEl) {
+			this.replayNextBtnEl.disabled = locked || !state || state.currentIndex >= state.total - 1;
+		}
+
+		if (this.replayScrubberEl) {
+			this.replayScrubberEl.max = String(Math.max(0, (state?.total ?? 0) - 1));
+			this.replayScrubberEl.value = String(state?.currentIndex ?? 0);
+			this.replayScrubberEl.disabled = locked || !state || state.total <= 1;
+		}
+
+		for (const btn of this.replaySpeedBtns ?? []) {
+			btn.disabled = locked;
+		}
+
+		const hasCommittedFrame = Boolean(
+			!locked &&
+			this.isReplayActive &&
+			!this.isDestroyed &&
+			(this.snapshotsMetaList?.length ?? 0) > 0 &&
+			this.snapshotsListScope &&
+			this.committedReplayFrameMeta &&
+			state &&
+			!state.isPlaying &&
+			!state.error &&
+			state.currentIndex === this.committedReplayFrameIndex
+		);
+
+		if (this.replayExportBtnEl) {
+			this.replayExportBtnEl.disabled = !hasCommittedFrame || !this.onExportReplaySnapshotCallback;
+		}
+
+		if (this.replayRestoreBtnEl) {
+			const restoreBlockedByAmbiguity = this.chapterFile === null && this.isLostIdentityAmbiguous;
+			this.replayRestoreBtnEl.disabled = !hasCommittedFrame || !this.onRestoreReplaySnapshotCallback || restoreBlockedByAmbiguity;
+		}
+	}
+
+	private async triggerReplayAction(kind: 'export' | 'restore'): Promise<void> {
+		if (this.isDestroyed || !this.isReplayActive || this.isReplayActionPending) return;
+		if (this.snapshotsMetaList.length === 0 || !this.snapshotsListScope) return;
+		const state = this.latestReplayState;
+		const committedMeta = this.committedReplayFrameMeta;
+		if (!committedMeta || !state || state.isPlaying || state.error || state.currentIndex !== this.committedReplayFrameIndex) return;
+		if (kind === 'restore' && this.chapterFile === null && this.isLostIdentityAmbiguous) return;
+
+		const callback = kind === 'export' ? this.onExportReplaySnapshotCallback : this.onRestoreReplaySnapshotCallback;
+		if (!callback) return;
+
+		this.replayController?.pause();
+		this.isReplayActionPending = true;
+		const actionGen = ++this.replayActionGeneration;
+		const listGen = this.listGeneration;
+		const frozenMeta: NativeSnapshotMeta = { ...committedMeta };
+		const frozenScope = { ...this.snapshotsListScope };
+		const matchingRef = (
+			this.currentSnapshotRef &&
+			this.currentSnapshotRef.key === frozenMeta.key &&
+			this.currentSnapshotRef.deviceId === frozenScope.deviceId &&
+			this.currentSnapshotRef.dbName === frozenScope.dbName
+		) ? { ...this.currentSnapshotRef } : null;
+
+		const frozenFile = this.chapterFile;
+		const historicalPath = this.trackedDeletedPath || this.chapterPath;
+		const exportDir = this.getParentDir(frozenFile ? frozenFile.path : historicalPath);
+		const targetPath = frozenFile ? frozenFile.path : (this.trackedDeletedPath ?? '');
+
+		this.updateReplayControlStates();
+
+		const request: ChapterSnapshotReplayActionRequest = {
+			meta: frozenMeta,
+			scope: frozenScope,
+			snapshotRef: matchingRef,
+			targetFile: frozenFile,
+			targetPath,
+			exportDir,
+			isLostIdentityAmbiguous: frozenFile === null && this.isLostIdentityAmbiguous,
+			ownerDocument: this.doc,
+			isValid: () => (
+				!this.isDestroyed &&
+				this.isReplayActive &&
+				this.replayActionGeneration === actionGen &&
+				this.listGeneration === listGen &&
+				this.committedReplayFrameMeta?.key === frozenMeta.key
+			),
+			onConfirmationOpen: (cancelFn) => {
+				if (this.replayActionGeneration === actionGen && !this.isDestroyed) {
+					this.activeReplayModalCancel = cancelFn;
+				} else {
+					cancelFn();
+				}
+			},
+			onConfirmationClose: () => {
+				if (this.replayActionGeneration === actionGen) {
+					this.activeReplayModalCancel = null;
+				}
+			},
+			onRestored: (file) => {
+				if (!request.isValid()) return;
+				this.chapterFile = file;
+				this.chapterPath = file.path;
+				this.chapterTitle = file.basename;
+				this.refreshLostIdentityState();
+				this.populateDropdowns();
+				if (!frozenFile && this.savedComparisonState) this.savedComparisonState.rightMode = 'current';
+			}
+		};
+
+		try {
+			await callback(request);
+		} finally {
+			if (!this.isDestroyed && this.replayActionGeneration === actionGen) {
+				this.isReplayActionPending = false;
+				this.activeReplayModalCancel = null;
+				this.updateReplayControlStates();
+			}
+		}
+	}
+
+	public async enterReplayMode(): Promise<void> {
+		if (this.isDestroyed || this.isReplayActive || this.snapshotsMetaList.length === 0) return;
+		this.cancelRefresh();
+		this.cancelPendingReplayAction();
+		this.isReplayActive = true;
+		this.replayAnchor = null;
+		this.committedReplayFrameMeta = null;
+		this.committedReplayFrameIndex = -1;
+		this.latestReplayState = null;
+		this.renderGeneration++;
+		this.savedComparisonState = { leftMode: this.leftMode, rightMode: this.rightMode };
+
+		// Clear comparison plaintext & caches on entry to avoid holding 2+ extra snapshots
+		this.leftContent = '';
+		this.rightContent = '';
+		this.cachedLeftSnapshot = null;
+		this.cachedRightSnapshot = null;
+		this.diffResult = null;
+
+		this.panelEl.addClass('is-replay');
+		this.panelEl.removeClass('is-single-view');
+		this.diffContainerEl.empty();
+		if (this.bannerTextEl) this.bannerTextEl.setText(t('snapshot.replay-hint'));
+		this.clearNavigation();
+
+		this.replayController = new ChapterSnapshotReplayController({
+			nativeSnapshotService: this.nativeSnapshotService,
+			snapshots: this.snapshotsMetaList,
+			currentSnapshotRef: this.currentSnapshotRef,
+			getScopeList: () => this.snapshotsListScope,
+			timerWindow: {
+				setTimeout: (fn, ms) => this.win.setTimeout(() => { void fn(); }, ms),
+				clearTimeout: (id) => this.win.clearTimeout(id)
+			},
+			onStateChange: (state) => this.onReplayStateChange(state),
+			onFrame: (frame) => this.onReplayFrame(frame),
+			onError: (err) => this.onReplayError(err)
+		});
+
+		await this.replayController.startReplay();
+	}
+
+	public async exitReplayMode(options?: { restoreComparison?: boolean }): Promise<void> {
+		if (!this.isReplayActive) return;
+		this.cancelPendingReplayAction();
+		this.isReplayActive = false;
+		this.replayAnchor = null;
+		this.committedReplayFrameMeta = null;
+		this.committedReplayFrameIndex = -1;
+		this.latestReplayState = null;
+		this.updateReplayControlStates();
+
+		if (this.replayController) {
+			this.replayController.destroy();
+			this.replayController = null;
+		}
+
+		this.panelEl.removeClass('is-replay');
+		this.renderGeneration++;
+		this.updatePresentationMode();
+		if (this.bannerTextEl) this.bannerTextEl.setText(t('snapshot.banner-local-retention'));
+		this.clearNavigation();
+
+		if (options?.restoreComparison === false) {
+			this.savedComparisonState = null;
+			return;
+		}
+
+		if (this.savedComparisonState) {
+			this.leftMode = this.savedComparisonState.leftMode;
+			this.rightMode = this.savedComparisonState.rightMode;
+			this.savedComparisonState = null;
+		}
+		this.updateSelectDropdownValues();
+		await this.loadAndRenderDiff();
+	}
+
+	private onReplayStateChange(state: ReplayState): void {
+		if (this.isDestroyed || !this.isReplayActive) return;
+		this.latestReplayState = state;
+		if (state.error || state.total === 0) {
+			this.committedReplayFrameMeta = null;
+			this.committedReplayFrameIndex = -1;
+		}
+		this.updateReplayControlStates();
+
+		if (this.replayInfoEl) {
+			const meta = state.currentMeta;
+			let timeStr = '';
+			if (meta) {
+				const d = new Date(meta.ts);
+				const pad = (n: number) => String(n).padStart(2, '0');
+				timeStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+			}
+			const idxStr = state.total > 0 ? `${state.currentIndex + 1} / ${state.total}` : '0 / 0';
+			const label = timeStr ? `${idxStr} (${timeStr})` : idxStr;
+			this.replayInfoEl.setText(label);
+			this.replayScrubberEl?.setAttribute?.('aria-valuetext', label);
+		}
+
+		const speeds: ReplaySpeed[] = [1, 3, 5];
+		this.replaySpeedBtns.forEach((btn, i) => {
+			const active = speeds[i] === state.speed;
+			btn.toggleClass('is-active', active);
+			btn?.setAttribute?.('aria-pressed', String(active));
+		});
+	}
+
+	private getReplayAnchorTop(anchor: ReplayViewportAnchor): number | null {
+		const value = anchor.node.textContent ?? '';
+		if (!value || typeof this.doc.createRange !== 'function') return null;
+		let start = Math.min(anchor.nodeOffset, value.length - 1);
+		const code = value.charCodeAt(start);
+		if (start > 0 && code >= 0xdc00 && code <= 0xdfff) start--;
+		const range = this.doc.createRange();
+		range.setStart(anchor.node, start);
+		range.setEnd(anchor.node, Math.min(value.length, start + ((value.codePointAt(start) ?? 0) > 0xffff ? 2 : 1)));
+		const rect = range.getClientRects()[0];
+		return rect && rect.height > 0 ? rect.top : null;
+	}
+
+	private async onReplayFrame(frame: ReplayFrameData): Promise<void> {
+		if (frame.cancellationToken.isCancelled || this.isDestroyed || !this.isReplayActive) return;
+		this.clearNavigation();
+		const renderGen = (this.renderGeneration = (this.renderGeneration ?? 0) + 1);
+		const previousScrollTop = this.diffContainerEl.scrollTop ?? 0;
+		const previousAnchor = frame.mode === 'settled' && this.replayAnchor?.index === frame.index ? this.replayAnchor : null;
+		const previousAnchorTop = previousAnchor ? this.getReplayAnchorTop(previousAnchor) : null;
+		let nextAnchor: ReplayViewportAnchor | null = null;
+
+		const content = this.diffContainerEl.createDiv({ cls: 'wn-snapshot-replay-body' });
+		content.remove();
+
+		const { body } = ChapterDiffEngine.splitFrontmatterAndBody(frame.text);
+		const trimmed = body.trim();
+
+		if (frame.mode === 'transition' && frame.diffResult) {
+			const changes = getReplayTextChanges(frame.diffResult);
+			let rightOffset = 0;
+			let firstGroupFinished = false;
+			let anchorIsRemoval = false;
+			for (let index = 0; index < changes.length; index++) {
+				if (index > 0 && index % 80 === 0) {
+					await new Promise<void>((resolve) => this.win.setTimeout(resolve, 0));
+					if (frame.cancellationToken.isCancelled || this.isDestroyed || !this.isReplayActive || renderGen !== this.renderGeneration) return;
+				}
+				const change = changes[index];
+				if (!change.value) continue;
+				const node = this.doc.createTextNode(change.value);
+				const isChange = Boolean(change.added || change.removed);
+				const parent = isChange
+					? content.createEl(change.added ? 'ins' : 'del', { cls: change.added ? 'wn-diff-ins' : 'wn-diff-del' })
+					: content;
+				parent.appendChild(node);
+				const substantiveOffset = change.value.search(/\S/u);
+				if (substantiveOffset >= 0) {
+					if (isChange && (!nextAnchor || (!firstGroupFinished && anchorIsRemoval && change.added))) {
+						nextAnchor = { index: frame.index, node, nodeOffset: substantiveOffset, rightOffset: rightOffset + (change.removed ? 0 : substantiveOffset) };
+						anchorIsRemoval = Boolean(change.removed);
+					} else if (!isChange && nextAnchor) firstGroupFinished = true;
+				}
+				if (!change.removed) rightOffset += change.value.length;
+			}
+		} else if (!trimmed) {
+			const emptyMsg = content.createDiv('wn-snapshot-empty-msg');
+			emptyMsg.createSpan({ text: t('snapshot.replay-empty') });
+		} else {
+			const node = this.doc.createTextNode(body);
+			content.appendChild(node);
+			if (previousAnchor) nextAnchor = { ...previousAnchor, node, nodeOffset: previousAnchor.rightOffset };
+		}
+
+		if (frame.cancellationToken.isCancelled || this.isDestroyed || !this.isReplayActive || renderGen !== this.renderGeneration) return;
+		this.diffContainerEl.empty();
+		this.diffContainerEl.appendChild(content);
+		this.committedReplayFrameMeta = { ...frame.meta };
+		this.committedReplayFrameIndex = frame.index;
+		this.updateReplayControlStates();
+		this.updateObservedContentRoot(content);
+		this.diffContainerEl.scrollTop = frame.mode === 'first' ? 0 : previousScrollTop;
+		this.replayAnchor = nextAnchor;
+		const nextAnchorTop = nextAnchor ? this.getReplayAnchorTop(nextAnchor) : null;
+		if (nextAnchorTop !== null) {
+			const wantedTop = previousAnchorTop ?? (this.diffContainerEl.getBoundingClientRect().top + 40);
+			this.diffContainerEl.scrollTop = Math.max(0, this.diffContainerEl.scrollTop + nextAnchorTop - wantedTop);
+		}
+	}
+
+	private onReplayError(error: string): void {
+		if (this.isDestroyed || !this.isReplayActive) return;
+		this.committedReplayFrameMeta = null;
+		this.committedReplayFrameIndex = -1;
+		this.updateReplayControlStates();
+		this.replayAnchor = null;
+		this.updateObservedContentRoot(null);
+		this.diffContainerEl.empty();
+		this.diffContainerEl.setText(error);
 	}
 
 	private swapSides(): void {
@@ -540,7 +1084,7 @@ export class ChapterSnapshotPanel {
 	}
 
 	private updatePresentationMode(): void {
-		if (this.isDestroyed) return;
+		if (this.isDestroyed || this.isReplayActive) return;
 		const next = this.doc.body.hasClass?.('is-phone') === true
 			&& (this.orientationQuery?.matches ?? this.win.innerHeight >= this.win.innerWidth);
 		const changed = next !== this.isPhonePortrait;
@@ -550,7 +1094,7 @@ export class ChapterSnapshotPanel {
 	}
 
 	private async renderPresentation(): Promise<void> {
-		if (this.isDestroyed || !this.diffResult) return;
+		if (this.isDestroyed || this.isReplayActive || !this.diffResult) return;
 		this.clearNavigation();
 		await this.renderDiffDom(this.diffGeneration, this.diffResult);
 	}
@@ -774,6 +1318,8 @@ export class ChapterSnapshotPanel {
 	}
 
 	private async initializeData(): Promise<void> {
+		if (this.replayEntryBtnEl) this.replayEntryBtnEl.disabled = true;
+		this.snapshotsMetaList = [];
 		this.clearNavigation();
 		this.cachedLeftSnapshot = null;
 		this.cachedRightSnapshot = null;
@@ -859,6 +1405,10 @@ export class ChapterSnapshotPanel {
 			});
 		}
 
+		if (this.replayEntryBtnEl) {
+			this.replayEntryBtnEl.disabled = this.snapshotsMetaList.length === 0;
+		}
+
 		this.updateSelectDropdownValues();
 	}
 
@@ -883,6 +1433,12 @@ export class ChapterSnapshotPanel {
 	): Promise<void> {
 		if (this.isDestroyed) return;
 
+		if (this.isReplayActive) {
+			await this.exitReplayMode({ restoreComparison: false });
+		} else {
+			this.cancelPendingReplayAction();
+		}
+
 		if (this.editorDebounceTimer !== null) {
 			this.win.clearTimeout(this.editorDebounceTimer);
 			this.editorDebounceTimer = null;
@@ -896,6 +1452,7 @@ export class ChapterSnapshotPanel {
 		if (events) this.allJourneyEvents = events;
 		this.sourceEditor = sourceEditor ?? null;
 		this.journeyEventId = journeyEvent?.id;
+		this.refreshLostIdentityState();
 		this.isComposing = false;
 		this.hasPendingDiffAfterComposition = false;
 		this.leftContent = '';
@@ -940,6 +1497,7 @@ export class ChapterSnapshotPanel {
 	}
 
 	private async loadAndRenderDiff(currentTextOverride?: string): Promise<void> {
+		if (this.isReplayActive) return;
 		this.cancelRefresh();
 		const currentGen = this.diffGeneration;
 		this.clearNavigation();
@@ -1342,23 +1900,20 @@ export class ChapterSnapshotPanel {
 		nextX = Math.max(10, Math.min(nextX, maxW));
 		nextY = Math.max(10, Math.min(nextY, maxH));
 
+		this.panelEl.addClass('is-dragged');
 		this.panelEl.setCssProps({
 			left: `${nextX}px`,
-			top: `${nextY}px`,
-			transform: 'none',
-			right: 'auto',
-			bottom: 'auto'
+			top: `${nextY}px`
 		});
 	}
 
 	private clampPosition(): void {
 		if (this.isDestroyed || this.doc.body.hasClass('is-phone')) return;
 		const rect = this.panelEl.getBoundingClientRect();
+		this.panelEl.addClass('is-dragged');
 		this.panelEl.setCssProps({
 			left: `${Math.max(10, Math.min(rect.left, this.win.innerWidth - rect.width - 10))}px`,
-			top: `${Math.max(10, Math.min(rect.top, this.win.innerHeight - Math.min(rect.height, 60) - 10))}px`,
-			transform: 'none',
-			right: 'auto', bottom: 'auto'
+			top: `${Math.max(10, Math.min(rect.top, this.win.innerHeight - Math.min(rect.height, 60) - 10))}px`
 		});
 	}
 
@@ -1374,6 +1929,7 @@ export class ChapterSnapshotPanel {
 	public destroy(): void {
 		if (this.isDestroyed) return;
 		this.isDestroyed = true;
+		this.cancelPendingReplayAction();
 		this.renderGeneration = (this.renderGeneration ?? 0) + 1;
 
 		if (this.editorDebounceTimer !== null && this.editorDebounceTimer !== undefined) {
@@ -1421,6 +1977,13 @@ export class ChapterSnapshotPanel {
 		this.doc.removeEventListener('fullscreenchange', this.boundFullscreenChange);
 
 		this.onPointerUp();
+
+		if (this.replayController) {
+			this.replayController.destroy();
+			this.replayController = null;
+		}
+		this.isReplayActive = false;
+		this.replayAnchor = null;
 
 		// 清理内存明文缓存，避免长期持有
 		this.leftContent = '';

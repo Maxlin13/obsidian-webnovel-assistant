@@ -1,6 +1,7 @@
-import { Modal, Setting, TFile, setTooltip, setIcon, Notice } from 'obsidian';
+import { showPluginNotice } from '../services/PluginNoticeService';
+import { Modal, Setting, TFile, setTooltip, setIcon } from 'obsidian';
 import type { App, TextComponent, TFolder, ButtonComponent } from 'obsidian';
-import type { CharacterManager, LoreCategoryOption } from '../services/CharacterManager';
+import { collectExistingLoreTypes, type CharacterManager, type LoreCategoryOption } from '../services/CharacterManager';
 import { t } from '../i18n';
 import { FileSuggestModal } from './FileSuggestModal';
 import {
@@ -63,6 +64,7 @@ export class AddLoreModal extends Modal {
 
 	constructor(app: App, plugin: AddLorePlugin, initialName: string, bookPath: string) {
 		super(app);
+		this.modalEl.addClass('wn-plugin-modal');
 		this.plugin = plugin;
 		this.loreName = initialName;
 		this.loreCategory = '';
@@ -78,30 +80,6 @@ export class AddLoreModal extends Modal {
 	 */
 	findLoreFolder(): TFolder | null {
 		return this.plugin.characterManager.findLoreFolder(this.bookPath);
-	}
-
-	/**
-	 * 扫描设定文件夹中现有所有 md 文件，提取已存在的设定类型
-	 */
-	async collectExistingTypes(files: TFile[]): Promise<string[]> {
-		const typesSet = new Set<string>();
-		for (const file of files) {
-			try {
-				const content = await this.app.vault.cachedRead(file);
-				const matches = content.matchAll(/(?:\*\*|__)?(?:类型|類型|Type)(?:\*\*|__)?\s*[:：]\s*([^\n]+)/gi);
-				for (const match of matches) {
-					if (match[1]) {
-						const typeVal = match[1].trim();
-						if (typeVal) {
-							typesSet.add(typeVal);
-						}
-					}
-				}
-			} catch {
-				// 忽略读取异常
-			}
-		}
-		return Array.from(typesSet);
 	}
 
 	private isHistoryActionDisabled(): boolean {
@@ -240,7 +218,7 @@ export class AddLoreModal extends Modal {
 			await this.plugin.saveSettings();
 		} catch (error) {
 			Logger.error('[AddLoreModal] 保存设定模板历史记录失败:', error);
-			new Notice(t('notice.lore-template-history-save-failed'));
+			showPluginNotice(t('notice.lore-template-history-save-failed'));
 
 			// Restore previous history on failure only if it is still the exact operation's array reference
 			if (this.plugin.settings.loreTemplateHistory === nextHistory) {
@@ -315,7 +293,7 @@ export class AddLoreModal extends Modal {
 			if (this.isModalClosed || currentToken !== this.templateReadToken) {
 				return;
 			}
-			new Notice(t('notice.lore-template-read-failed'));
+			showPluginNotice(t('notice.lore-template-read-failed'));
 		} finally {
 			if (!this.isModalClosed && currentToken === this.templateReadToken) {
 				this.isReadingTemplate = false;
@@ -461,7 +439,7 @@ export class AddLoreModal extends Modal {
 		const existingFiles = this.availableCategories
 			.map(c => c.file)
 			.filter((f): f is TFile => f instanceof TFile);
-		const existingTypes = await this.collectExistingTypes(existingFiles);
+		const existingTypes = await collectExistingLoreTypes(this.app.vault, existingFiles);
 		if (this.isModalClosed) return;
 
 		this.loreType = '';
@@ -723,11 +701,11 @@ export class AddLoreModal extends Modal {
 							if (success && !this.isModalClosed) {
 								this.close();
 							} else if (!success && !this.isModalClosed) {
-								new Notice(t('notice.lore-save-failed'));
+								showPluginNotice(t('notice.lore-save-failed'));
 							}
 						} catch {
 							if (!this.isModalClosed) {
-								new Notice(t('notice.lore-save-failed'));
+								showPluginNotice(t('notice.lore-save-failed'));
 							}
 						} finally {
 							this.isSaving = false;

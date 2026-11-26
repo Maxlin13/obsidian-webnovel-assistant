@@ -1,4 +1,5 @@
-import { TFile, Notice, Vault, type TAbstractFile } from 'obsidian';
+import { showPluginNotice } from './PluginNoticeService';
+import type { TFile, Vault } from 'obsidian';
 import { ChapterSorter } from './ChapterSorter';
 import { getDefaultFileName, getDefaultFileNameCandidates } from '../i18n/data-keys';
 import { PLATFORM_DELAYS } from '../constants';
@@ -10,7 +11,7 @@ import type { WebNovelAssistantPlugin } from '../types/plugin';
 import { JsonSnapshotStore } from '../utils/JsonSnapshotStore';
 import { Logger } from '../utils/Logger';
 
-const CACHE_VERSION = 3;
+const CACHE_VERSION = 4;
 
 /**
  * 缓存条目接口
@@ -46,6 +47,8 @@ export class CacheManager {
 	// 快照持久化存储：确保数据保存的原子性、突发合并与冗余写入抑制
 	private store: JsonSnapshotStore<CacheData>;
 	private pendingMobileRefreshTimers = new Set<number>();
+	private activeReadTokens = new Map<string, Set<{ stale: boolean }>>();
+	private cacheEpoch = 0;
 
 	constructor(plugin: WebNovelAssistantPlugin) {
 		this.cache = new Map();
@@ -86,35 +89,32 @@ export class CacheManager {
 	 * 从持久化存储加载缓存
 	 */
 	async loadCache(): Promise<boolean> {
-		if (!this.plugin) return false;
+		if (this.plugin.isUnloading) return false;
+		const epoch = this.cacheEpoch;
 
 		try {
 			let cacheData: CacheData | undefined;
 			let shouldPersistMigration = false;
 			const adapter = this.plugin.app.vault.adapter;
 
-			// 首选：从独立缓存文件加载
-			if (await adapter.exists(this.cacheFilePath)) {
+			// 首选独立缓存文件，缺失时兼容旧版 data.json。
+			const exists = await adapter.exists(this.cacheFilePath);
+			if (!this.isBuildCurrent(epoch)) return false;
+			if (exists) {
 				const content = await adapter.read(this.cacheFilePath);
+				if (!this.isBuildCurrent(epoch)) return false;
 				const parsed = JSON.parse(content) as Record<string, unknown>;
 				if (parsed && typeof parsed === 'object' && typeof parsed.version === 'number' && typeof parsed.timestamp === 'number' && Array.isArray(parsed.entries)) {
 					cacheData = parsed as unknown as CacheData;
-				} else {
-					return false;
 				}
 			} else {
-				// 兼容：从 data.json 读取旧版缓存进行迁移
-				const data = await this.plugin.loadData();
-				if (data && (data as Record<string, unknown>).cacheData) {
-					cacheData = (data as Record<string, unknown>).cacheData as CacheData;
-					shouldPersistMigration = true;
-				}
+				const data = await this.plugin.loadData() as { cacheData?: CacheData } | null;
+				if (!this.isBuildCurrent(epoch)) return false;
+				cacheData = data?.cacheData;
+				shouldPersistMigration = Boolean(cacheData);
 			}
+			if (!cacheData) return false;
 
-			if (!cacheData) {
-				return false;
-			}
-			
 			// 检查版本
 			if (cacheData.version !== CACHE_VERSION) {
 				console.warn(`[CacheManager] 缓存版本不匹配 (${cacheData.version} != ${CACHE_VERSION})，忽略并重建`);
@@ -130,6 +130,8 @@ export class CacheManager {
 
 			// 加载缓存并标记为未修改干净状态（保持加载时的稳定时间戳）
 			this.lastCacheTimestamp = cacheData.timestamp;
+			this.cacheEpoch++;
+			this.markAllActiveReadsStale();
 			this.cache = new Map(cacheData.entries);
 			this.store.markClean(cacheData);
 
@@ -155,8 +157,7 @@ export class CacheManager {
 	 * 保存缓存到持久化存储（原子操作）
 	 */
 	async saveCache(): Promise<void> {
-		if (!this.plugin) return;
-		return this.store.save();
+		await this.store.save();
 	}
 
 	/**
@@ -173,6 +174,53 @@ export class CacheManager {
 		return this.store.isDirty();
 	}
 
+	private isBuildCurrent(epoch: number): boolean {
+		return !this.plugin.isUnloading && this.cacheEpoch === epoch;
+	}
+
+	/**
+	 * 统一批量读取文件并更新缓存（支持分片让权、时间戳与卸载安全检查）
+	 */
+	private async processFileReadBatch(
+		filesToProcess: readonly TFile[],
+		vault: Vault,
+		calculateWords: (content: string) => number,
+		epoch: number,
+		isFileInWorkspace?: (file: TFile) => boolean
+	): Promise<number> {
+		let failCount = 0;
+		const CHUNK_SIZE = 50;
+
+		for (let i = 0; i < filesToProcess.length; i++) {
+			if (!this.isBuildCurrent(epoch)) break;
+			const file = filesToProcess[i];
+			try {
+				const snapshot = this.beginFileReadSnapshot(file, vault);
+				if (!snapshot) continue;
+				try {
+					const content = await vault.cachedRead(file);
+					if (!this.isBuildCurrent(epoch)) break;
+					if (!this.isFileReadSnapshotValid(snapshot, vault, isFileInWorkspace)) {
+						continue;
+					}
+					const count = calculateWords(content);
+					this.applyFileCacheUpdate(file, count, vault, true);
+				} finally {
+					this.endFileReadSnapshot(snapshot);
+				}
+			} catch (error) {
+				console.error(`[CacheManager] 读取文件失败: ${file.path}`, error);
+				failCount++;
+			}
+
+			if ((i + 1) % CHUNK_SIZE === 0) {
+				await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+			}
+		}
+
+		return failCount;
+	}
+
 	/**
 	 * 初始化缓存 - 一次性读取所有文件构建完整缓存
 	 * @param vault Obsidian Vault 实例
@@ -184,51 +232,20 @@ export class CacheManager {
 		calculateWords: (content: string) => number,
 		isFileInWorkspace?: (file: TFile) => boolean
 	): Promise<void> {
+		if (this.plugin.isUnloading) return;
+		const epoch = this.cacheEpoch;
 		const startTime = Date.now();
 
 		try {
-			const allFiles: TFile[] = [];
-			Vault.recurseChildren(vault.getRoot(), (file: TAbstractFile) => {
-				if (file instanceof TFile && file.extension === 'md') {
-					allFiles.push(file);
-				}
-			});
-
-			// 如果提供了工作区检查函数，只处理工作区内的文件
-			const filesToProcess = isFileInWorkspace 
-				? allFiles.filter(f => isFileInWorkspace(f))
-				: allFiles;
-			
-			let failCount = 0;
-			const CHUNK_SIZE = 50;
-
-			// 批量读取所有文件并计算字数（分片让权，防止在大型库中阻塞主线程 UI）
-			for (let i = 0; i < filesToProcess.length; i++) {
-				const file = filesToProcess[i];
-				try {
-					const content = await vault.cachedRead(file);
-					const count = calculateWords(content);
-
-					// [BUGFIX] 使用 updateFileCache 而非直接 set，以复用时间戳守卫逻辑。
-					// 这样可以防止扫描过程中的旧字数覆盖掉启动瞬时产生的 modify 变动。
-					this.updateFileCache(file, count, vault);
-				} catch (error) {
-					console.error(`[CacheManager] 读取文件失败: ${file.path}`, error);
-					failCount++;
-					// 继续处理其他文件，不中断整个缓存构建
-				}
-
-				// 每处理 CHUNK_SIZE 个文件主动出让事件循环，保持界面响应
-				if ((i + 1) % CHUNK_SIZE === 0) {
-					await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
-				}
-			}
+			const files = this.plugin.getTrackedMarkdownFiles(true).filter(file =>
+				isFileInWorkspace ? isFileInWorkspace(file) : this.isEligibleForTotalWordCount(file));
+			const failCount = await this.processFileReadBatch(files, vault, calculateWords, epoch, isFileInWorkspace);
+			if (!this.isBuildCurrent(epoch)) return;
 
 			if (failCount > 0) {
 				console.warn(`[CacheManager] 警告: ${failCount} 个文件读取失败，缓存可能不完整`);
 			}
 
-			// 保存缓存到持久化存储
 			await this.saveCache();
 			Logger.info(`[CacheManager] 初始缓存构建完成，用时 ${Date.now() - startTime}ms`);
 		} catch (error) {
@@ -236,7 +253,6 @@ export class CacheManager {
 			throw error;
 		}
 	}
-
 
 	/**
 	 * 获取文件夹字数（从缓存）
@@ -248,6 +264,70 @@ export class CacheManager {
 		return entry ? entry.wordCount : null;
 	}
 
+	private markPathReadsStale(path: string): void {
+		const tokens = this.activeReadTokens.get(path);
+		if (!tokens) return;
+		for (const token of tokens) {
+			token.stale = true;
+		}
+	}
+
+	private markAllActiveReadsStale(): void {
+		for (const tokens of this.activeReadTokens.values()) {
+			for (const token of tokens) {
+				token.stale = true;
+			}
+		}
+	}
+
+	private beginFileReadSnapshot(file: TFile, vault: Vault) {
+		const path = file.path;
+		if (typeof vault.getAbstractFileByPath === 'function' && vault.getAbstractFileByPath(path) !== file) {
+			return null;
+		}
+		const token = { stale: false };
+		let set = this.activeReadTokens.get(path);
+		if (!set) {
+			set = new Set();
+			this.activeReadTokens.set(path, set);
+		}
+		set.add(token);
+		return {
+			file,
+			path,
+			mtime: file.stat?.mtime,
+			size: file.stat?.size,
+			entry: this.cache.get(path),
+			token,
+			epoch: this.cacheEpoch,
+		};
+	}
+
+	private endFileReadSnapshot(snapshot: NonNullable<ReturnType<CacheManager['beginFileReadSnapshot']>>): void {
+		const set = this.activeReadTokens.get(snapshot.path);
+		if (!set) return;
+		set.delete(snapshot.token);
+		if (set.size === 0) {
+			this.activeReadTokens.delete(snapshot.path);
+		}
+	}
+
+	private isFileReadSnapshotValid(
+		snapshot: NonNullable<ReturnType<CacheManager['beginFileReadSnapshot']>>,
+		vault: Vault,
+		isFileInWorkspace?: (file: TFile) => boolean
+	): boolean {
+		const { file, path, mtime, size, entry, token, epoch } = snapshot;
+		if (token.stale || this.cacheEpoch !== epoch) return false;
+		if (file.path !== path) return false;
+		if (file.stat?.mtime !== mtime || file.stat?.size !== size) return false;
+		if (typeof vault.getAbstractFileByPath === 'function' && vault.getAbstractFileByPath(path) !== file) return false;
+		if (this.cache.get(path) !== entry) return false;
+		if (!this.isEligibleForTotalWordCount(file)) return false;
+		if (isFileInWorkspace && !isFileInWorkspace(file)) return false;
+		return true;
+	}
+
 	/**
 	 * 更新单个文件的缓存（增量更新）
 	 * @param file 文件对象
@@ -255,6 +335,16 @@ export class CacheManager {
 	 * @param vault Vault 实例
 	 */
 	updateFileCache(file: TFile, newWordCount: number, _vault: Vault): number {
+		return this.applyFileCacheUpdate(file, newWordCount, _vault, false);
+	}
+
+	private applyFileCacheUpdate(
+		file: TFile,
+		newWordCount: number,
+		_vault: Vault,
+		allowBackwardsMtime: boolean
+	): number {
+		if (this.plugin.isUnloading) return 0;
 		if (!this.isEligibleForTotalWordCount(file)) {
 			if (this.cache.has(file.path)) {
 				this.invalidateCache(file.path, _vault);
@@ -266,10 +356,11 @@ export class CacheManager {
 		
 		// [BUGFIX] 时间戳校验：防止旧的异步读取结果覆盖新的缓存。
 		// 如果现有缓存的时间戳晚于当前文件的修改时间，说明已经有更近的修改（如编辑器实时更新）写入了缓存，应跳过。
-		if (oldEntry && oldEntry.lastModified > file.stat.mtime) {
+		if (!allowBackwardsMtime && oldEntry && oldEntry.lastModified > file.stat.mtime) {
 			return 0;
 		}
 
+		this.markPathReadsStale(file.path);
 		const oldCount = oldEntry ? oldEntry.wordCount : 0;
 		const delta = newWordCount - oldCount;
 
@@ -319,6 +410,7 @@ export class CacheManager {
 	 * @param _vault Vault 实例
 	 */
 	invalidateCache(path: string, _vault: Vault): void {
+		this.markPathReadsStale(path);
 		const entry = this.cache.get(path);
 		if (!entry) return;
 
@@ -350,6 +442,8 @@ export class CacheManager {
 	 * 清空所有缓存
 	 */
 	clearCache(): void {
+		this.cacheEpoch++;
+		this.markAllActiveReadsStale();
 		this.cache.clear();
 		this.markCacheDirty();
 	}
@@ -447,7 +541,7 @@ export class CacheManager {
 		const filePath = file.path;
 		return this._normalizedWorkspaceFolders.some(normalizedFolder => {
 			if (normalizedFolder === "") return true;
-			return filePath === normalizedFolder + ".md" || filePath.startsWith(normalizedFolder + "/");
+			return filePath === normalizedFolder || filePath === normalizedFolder + ".md" || filePath.startsWith(normalizedFolder + "/");
 		});
 	}
 
@@ -567,53 +661,41 @@ export class CacheManager {
 	}
 
 	async buildFolderCache(): Promise<void> {
-		if (!this.plugin.settings.showExplorerCounts) return;
+		if (!this.plugin.settings.showExplorerCounts || this.plugin.isUnloading) return;
 
 		try {
-			const loaded = this.getCacheStats().size > 0 ? true : await this.loadCache();
-			const workspaceFiles = this.plugin.getTrackedMarkdownFiles()
+			const beforeLoad = this.cacheEpoch;
+			const loaded = this.cache.size > 0 || await this.loadCache();
+			if (this.plugin.isUnloading || (!loaded && beforeLoad !== this.cacheEpoch)) return;
+			const epoch = this.cacheEpoch;
+			const vault = this.plugin.app.vault;
+			const workspaceFiles = this.plugin.getTrackedMarkdownFiles(true)
 				.filter(file => this.isEligibleForTotalWordCount(file));
-			if (!loaded) {
-				const notice = new Notice(t("notice.building-explorer-cache"), 0);
-				await this.buildInitialCache(
-					this.plugin.app.vault,
-					this.plugin.calculateAccurateWords.bind(this.plugin),
-					this.isEligibleForTotalWordCount.bind(this)
-				);
-				notice.hide();
-			} else {
+
+			let filesToRefresh = workspaceFiles;
+			if (loaded) {
 				const currentPaths = new Set(workspaceFiles.map(file => file.path));
-				for (const [path, entry] of Array.from(this.getEntries())) {
-					if (!entry.isFolder && !currentPaths.has(path)) {
-						this.invalidateCache(path, this.plugin.app.vault);
-					}
+				for (const [path, entry] of this.cache) {
+					if (!entry.isFolder && !currentPaths.has(path)) this.invalidateCache(path, vault);
 				}
-
-				const filesToRefresh = workspaceFiles.filter(file => {
-					const entry = this.cache.get(file.path);
-					return !entry || entry.isFolder === true || entry.lastModified !== file.stat.mtime;
-				});
-
-				for (const file of filesToRefresh) {
-					try {
-						// 先移除旧条目，避免“文件被恢复为更早 mtime”时触发时间戳守卫而跳过更新。
-						if (this.cache.has(file.path)) {
-							this.invalidateCache(file.path, this.plugin.app.vault);
-						}
-						const content = await this.plugin.app.vault.cachedRead(file);
-						const count = this.plugin.calculateAccurateWords(content);
-						this.updateFileCache(file, count, this.plugin.app.vault);
-					} catch (err) {
-						console.warn("[CacheManager] Failed to read file during cache build", err);
-					}
-				}
-				this.rebuildFolderEntries();
-				await this.saveCache();
+				filesToRefresh = workspaceFiles.filter(file => !this.isFileCacheCurrent(file));
 			}
+
+			const notice = loaded ? undefined : showPluginNotice(t("notice.building-explorer-cache"), 0);
+			try {
+				await this.processFileReadBatch(filesToRefresh, vault, content => this.plugin.calculateAccurateWords(content), epoch);
+			} finally {
+				notice?.hide();
+			}
+			if (!this.isBuildCurrent(epoch)) return;
+			if (loaded) this.rebuildFolderEntries();
+			await this.saveCache();
+			if (!this.isBuildCurrent(epoch)) return;
 
 			if (isMobile()) {
 				const timer = window.setTimeout(() => {
 					this.pendingMobileRefreshTimers.delete(timer);
+					if (this.plugin.isUnloading) return;
 					this.plugin.fileExplorerPatcher?.refreshFolderCounts();
 					if (this.plugin.settings.enableHomepage) void this.plugin.homepageManager?.refreshHomepageViews();
 				}, PLATFORM_DELAYS.MOBILE_CACHE_REFRESH_DELAY);
@@ -623,12 +705,13 @@ export class CacheManager {
 				if (this.plugin.settings.enableHomepage) void this.plugin.homepageManager?.refreshHomepageViews();
 			}
 
-			new Notice(t("notice.explorer-cache-complete"), 3000);
+			showPluginNotice(t("notice.explorer-cache-complete"), 3000);
 		} catch (error) {
+			if (this.plugin.isUnloading) return;
 			console.error("[Plugin] 缓存构建失败:", error);
 			this.plugin.settings.showExplorerCounts = false;
 			await this.plugin.saveSettings();
-			new Notice(
+			showPluginNotice(
 				t("notice.explorer-cache-failed", { error: error instanceof Error ? error.message : String(error) }),
 				10000
 			);

@@ -56,6 +56,7 @@ export default tseslint.config(
 				},
 			],
 			'no-irregular-whitespace': 'error',
+			'obsidianmd/prefer-create-el': 'error',
 			'obsidianmd/ui/sentence-case': 'off',
 		},
 	},

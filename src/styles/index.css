@@ -32,11 +32,14 @@
 @import "./features/immersive-folders.css";
 @import "./features/immersive-topbar-controls.css";
 @import "./features/immersive-volume.css";
+@import "./features/immersive-manuscript.css";
+@import "./features/immersive-mobile.css";
 @import "./features/character-match.css";
 @import "./features/sticky-note-list.css";
 @import "./features/floating-notes.css";
 @import "./features/proofreading.css";
 @import "./features/chapter-snapshot.css";
+@import "./features/chapter-reference.css";
 
 /* Core Studio Views */
 @import "./views/workbench.css";
@@ -81,6 +84,7 @@
 @import "./modals/lore-modal.css";
 @import "./modals/import-modal.css";
 @import "./modals/template-choice.css";
+@import "./modals/daily-stats-modal.css";
 
 /* Responsive Device Overrides */
 @import "./responsive/phone-base.css";

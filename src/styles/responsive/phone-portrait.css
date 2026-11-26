@@ -108,6 +108,15 @@
 		height: 30px;
 	}
 
+	body.is-phone .wn-workbench-filter-input-wrapper.wn-workbench-filter-tag-search {
+		height: auto;
+		min-height: 30px;
+	}
+
+	body.is-phone .wn-workbench-filter-history {
+		order: 5;
+	}
+
 	body.is-phone .wn-workbench-filter-icon svg {
 		width: 14px;
 		height: 14px;
@@ -143,12 +152,10 @@
 	}
 
 	body.is-phone .wn-corkboard-card-title {
-		font-size: var(--wn-phone-font-title);
 		font-weight: 600;
 	}
 
 	body.is-phone .wn-corkboard-card-status {
-		font-size: var(--wn-phone-font-meta);
 		padding: 1px 4px;
 	}
 
@@ -160,7 +167,6 @@
 	body.is-phone .wn-corkboard-card-text,
 	body.is-phone body textarea.wn-corkboard-textarea,
 	body.is-phone .wn-corkboard-card-content .wn-corkboard-textarea {
-		font-size: var(--wn-phone-font-body);
 		font-weight: 400;
 		line-height: 1.4;
 	}
@@ -184,7 +190,13 @@
 		padding-left: 14px;
 	}
 
-	body.is-phone .wn-timeline-node-title::before,
+	body.is-phone .wn-timeline-node-handle {
+		width: 9px;
+		height: 9px;
+		border-width: 1.5px;
+		left: -2px;
+	}
+
 	body.is-phone .wn-timeline-add-node-row::before {
 		width: 7px;
 		height: 7px;
@@ -208,19 +220,6 @@
 		font-size: var(--wn-phone-font-body);
 		font-weight: 400;
 		line-height: 1.4;
-	}
-
-	/* 设定看板卡片模式 - 文件 Tab 栏手机端精细微缩 */
-	body.is-phone .wn-lore-file-tabs {
-		padding: 0 8px 6px;
-		gap: 4px;
-	}
-
-	body.is-phone .wn-lore-file-tab {
-		font-size: var(--wn-phone-font-control);
-		padding: 3px 8px;
-		border-radius: 5px;
-		gap: 4px;
 	}
 
 	body.is-phone .wn-lore-file-tab-count {
@@ -362,16 +361,16 @@
 		border-radius: 3px;
 	}
 
-	body.is-phone .wn-lore-board-mini-card-title {
-		font-size: var(--wn-phone-font-title);
+	body.is-phone .wn-lore-board-layout-table .wn-lore-board-mini-card-title {
+		font-size: calc(var(--wn-phone-font-title) - 2px);
 	}
 
-	body.is-phone .wn-lore-board-mini-card-count {
-		font-size: var(--wn-phone-font-meta);
+	body.is-phone .wn-lore-board-layout-table .wn-lore-board-mini-card-count {
+		font-size: calc(var(--wn-phone-font-meta) - 1px);
 	}
 
 	/* 伏笔侧面板卡片与回收/废弃按钮字体恢复侧栏标准字号 */
-	body.is-phone .foreshadowing-entry-card,
+	body.is-phone .wn-foreshadowing-entry-card,
 	body.is-phone .wn-foreshadowing-card {
 		padding: var(--wn-phone-card-padding);
 		margin-bottom: 10px;
@@ -379,45 +378,45 @@
 		border-radius: var(--wn-phone-card-radius);
 	}
 
-	body.is-phone .foreshadowing-entry-desc {
+	body.is-phone .wn-foreshadowing-entry-desc {
 		margin-bottom: 4px;
 	}
 
-	body.is-phone .foreshadowing-entry-desc-text {
+	body.is-phone .wn-foreshadowing-entry-desc-text {
 		font-size: var(--wn-phone-font-title);
 		font-weight: 600;
 		line-height: 1.4;
 	}
 
-	body.is-phone .foreshadowing-entry-quote,
-	body.is-phone .foreshadowing-entry-quote-text {
+	body.is-phone .wn-foreshadowing-entry-quote,
+	body.is-phone .wn-foreshadowing-entry-quote-text {
 		padding: 0.25em 0.375em;
 		font-size: var(--wn-phone-font-body);
 		line-height: 1.45;
 	}
 
-	body.is-phone .foreshadowing-entry-tag,
-	body.is-phone .foreshadowing-status-pill,
+	body.is-phone .wn-foreshadowing-entry-tag,
+	body.is-phone .wn-foreshadowing-status-pill,
 	body.is-phone .wn-badge-foreshadowing {
 		font-size: var(--wn-phone-font-meta);
 		padding: 2px 6px;
 	}
 
-	body.is-phone .foreshadowing-entry-footer {
+	body.is-phone .wn-foreshadowing-entry-footer {
 		margin-top: 6px;
 		gap: 8px;
 		align-items: center;
 	}
 
-	body.is-phone .foreshadowing-entry-actions {
+	body.is-phone .wn-foreshadowing-entry-actions {
 		gap: 8px;
 		align-items: center;
 		margin: 0;
 	}
 
-	body.is-phone .foreshadowing-action-btn,
-	body.is-phone .foreshadowing-recover-btn,
-	body.is-phone .foreshadowing-deprecate-btn {
+	body.is-phone .wn-foreshadowing-action-btn,
+	body.is-phone .wn-foreshadowing-recover-btn,
+	body.is-phone .wn-foreshadowing-deprecate-btn {
 		font-size: var(--wn-phone-font-control);
 		padding: 0 0.75em;
 		height: 2em;

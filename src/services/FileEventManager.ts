@@ -198,7 +198,12 @@ export class FileEventManager {
 			// 智能前置过滤：非目标网文文件立即早期返回，避免多余的 IO 与计算调度
 			if (!this.plugin.cacheManager.isEligibleForTotalWordCount(file)) return;
 
-			const isActiveFile = file.path === this.plugin.app.workspace.getActiveFile()?.path;
+			const imm = this.plugin.immersiveModeManager;
+			const isMobileScoped = imm?.isMobileDataIsolationActive() ?? false;
+			const activeTrackedPath = isMobileScoped
+				? (imm?.getDataScopedMainFile())?.path
+				: this.plugin.app.workspace.getActiveFile()?.path;
+			const isActiveFile = file.path === activeTrackedPath;
 
 			if (!isActiveFile) {
 				try {
@@ -278,6 +283,7 @@ export class FileEventManager {
 
 	private registerRenameHandler(): void {
 		this.plugin.registerEvent(this.plugin.app.vault.on('rename', (abstractFile, oldPath) => {
+			this.plugin.workerManager.handleFileRename(abstractFile, oldPath);
 			if (abstractFile instanceof TFile && abstractFile.extension === 'md') {
 				void this.plugin.writingJourneyService.handleVaultRename(abstractFile, oldPath).catch(error => {
 					Logger.error('[WritingJourney] Failed to record external rename:', error);

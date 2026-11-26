@@ -753,6 +753,45 @@ describe('RelationGraphManager', () => {
 			// destroy() stops simulation cleanly
 			engine.destroy();
 		});
+
+		it('updates dormant forces without clearing self-passed nodes or reheating a converged simulation', () => {
+			const nodeA = { id: 'NodeA', x: 120, y: 140, vx: 0, vy: 0, pinned: false };
+			const nodeB = { id: 'NodeB', x: 260, y: 210, vx: 0, vy: 0, pinned: true };
+			const engine = new ForceLayoutEngine([nodeA, nodeB], [], 400, 400);
+
+			// Converge the simulation completely
+			let guard = 0;
+			while (engine.tick() && guard < 1000) {
+				guard++;
+			}
+			expect(engine.isConverged).toBe(true);
+
+			const convergedAX = engine.nodes[0].x;
+			const convergedAY = engine.nodes[0].y;
+			const convergedBX = engine.nodes[1].x;
+			const convergedBY = engine.nodes[1].y;
+			const convergedAlpha = engine.alpha;
+
+			// Passing engine.nodes itself with a new edge must NOT empty engine.nodes or reheat alpha
+			engine.updateData(engine.nodes, [{ source: 'NodeA', target: 'NodeB' }]);
+			expect(engine.nodes).toHaveLength(2);
+			expect(engine.edges).toHaveLength(1);
+			expect(engine.isConverged).toBe(true);
+			expect(engine.alpha).toBe(convergedAlpha);
+			expect(engine.tick()).toBe(false);
+			expect(engine.nodes[0].x).toBe(convergedAX);
+			expect(engine.nodes[0].y).toBe(convergedAY);
+			expect(engine.nodes[1].x).toBe(convergedBX);
+			expect(engine.nodes[1].y).toBe(convergedBY);
+
+			// Passing already-resolved D3 edge objects again must stay valid and keep nodes intact
+			engine.updateData(engine.nodes, engine.edges);
+			expect(engine.nodes).toHaveLength(2);
+			expect(engine.edges).toHaveLength(1);
+			expect(engine.isConverged).toBe(true);
+
+			engine.destroy();
+		});
 	});
 
 	describe('GraphInteractionController', () => {
@@ -995,6 +1034,70 @@ describe('RelationGraphManager', () => {
 			expect(callbacks.onNodeHover).toHaveBeenCalledWith(null, expect.anything());
 
 			controller.unbindEvents();
+		});
+
+		it('clears stale hovered node on canvas mouseleave and viewport interactions, and unbinds mouseleave', () => {
+			const canvas = createMockCanvas();
+			const state = createTestState();
+			const onCanvasMouseLeave = vi.fn();
+			const onViewportInteraction = vi.fn();
+			const callbacks = {
+				...createCallbacks(),
+				onCanvasMouseLeave,
+				onViewportInteraction
+			};
+
+			const testNode: GraphNode = {
+				id: 'Rowan',
+				heading: 'Rowan',
+				x: 200,
+				y: 200,
+				vx: 0,
+				vy: 0,
+				pinned: false
+			} as GraphNode;
+
+			const controller = new GraphInteractionController(canvas as unknown as HTMLCanvasElement, state, callbacks);
+			controller.updateLayout({ nodes: [testNode], edges: [] });
+			controller.bindEvents();
+
+			expect(canvas.hasListener('mouseleave')).toBe(true);
+
+			// Hover node then leave canvas directly
+			canvas.dispatch('mousemove', { clientX: 200, clientY: 200, preventDefault: vi.fn() });
+			expect(state.hoveredNode).toBe(testNode);
+			vi.mocked(callbacks.requestRender).mockClear();
+
+			canvas.dispatch('mouseleave', { relatedTarget: null });
+			expect(state.hoveredNode).toBeNull();
+			expect(callbacks.requestRender).toHaveBeenCalledOnce();
+			expect(canvas.setCssStyles).toHaveBeenLastCalledWith({ cursor: 'default' });
+			expect(onCanvasMouseLeave).toHaveBeenCalledOnce();
+
+			// Hover node then zoom via wheel
+			canvas.dispatch('mousemove', { clientX: 200, clientY: 200, preventDefault: vi.fn() });
+			expect(state.hoveredNode).toBe(testNode);
+			canvas.dispatch('wheel', { deltaY: -100, clientX: 200, clientY: 200, preventDefault: vi.fn() });
+			expect(state.hoveredNode).toBeNull();
+			expect(onViewportInteraction).toHaveBeenCalledTimes(1);
+
+			// Hover node then mousedown (drag/pan start)
+			canvas.dispatch('mousemove', { clientX: 200, clientY: 200, preventDefault: vi.fn() });
+			expect(state.hoveredNode).toBe(testNode);
+			canvas.dispatch('mousedown', { button: 0, clientX: 200, clientY: 200, preventDefault: vi.fn() });
+			expect(state.hoveredNode).toBeNull();
+			expect(onViewportInteraction).toHaveBeenCalledTimes(2);
+			canvas.dispatchWindow('mouseup', { preventDefault: vi.fn() });
+
+			// Hover node then touchstart
+			canvas.dispatch('mousemove', { clientX: 200, clientY: 200, preventDefault: vi.fn() });
+			expect(state.hoveredNode).toBe(testNode);
+			canvas.dispatch('touchstart', { touches: [{ clientX: 50, clientY: 50 }], preventDefault: vi.fn() });
+			expect(state.hoveredNode).toBeNull();
+			expect(onViewportInteraction).toHaveBeenCalledTimes(3);
+
+			controller.unbindEvents();
+			expect(canvas.hasListener('mouseleave')).toBe(false);
 		});
 	});
 });

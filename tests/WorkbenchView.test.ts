@@ -15,9 +15,14 @@ import { TimelineBoardRenderer } from '../src/ui/components/TimelineBoardRendere
 import { WritingJourneyBoardRenderer } from '../src/ui/components/WritingJourneyBoardRenderer';
 import { ForeshadowingBoardRenderer } from '../src/ui/components/ForeshadowingBoardRenderer';
 import { ForeshadowingStatus } from '../src/types/foreshadowing';
-import { Platform, type TFile } from 'obsidian';
+import { Component, Platform, type TFile } from 'obsidian';
+import { RelationGraphManager, type GraphData, type GraphNode } from '../src/services/RelationGraphManager';
 import { getLatestChapterFolderPath } from '../src/utils/path';
 import { LoreBoardRenderer } from '../src/ui/components/LoreBoardRenderer';
+import { LoreCardRenderer } from '../src/ui/components/LoreCardRenderer';
+import { LoreHoverPopover } from '../src/ui/LoreHoverPopover';
+import { AdaptiveDebounceManager } from '../src/services/AdaptiveDebounceManager';
+import { GraphRenderer } from '../src/ui/components/GraphRenderer';
 
 const { getCurrentBookContextMock, findBookRootMock, MockTFile, MockTFolder, mockMenuInstances, MockMenu, mockModalInstances, MockModal } = vi.hoisted(() => {
 	class HoistedMockMenuItem {
@@ -85,6 +90,7 @@ const { getCurrentBookContextMock, findBookRootMock, MockTFile, MockTFolder, moc
 	const modalInstances: unknown[] = [];
 	class HoistedMockModal {
 		app: unknown;
+		modalEl = { addClass: vi.fn() };
 		defaultPrefix?: string;
 		onSubmit?: (title: string, templateContent: string) => void;
 
@@ -246,14 +252,22 @@ vi.mock('../src/ui/components/TimelineBoardRenderer', () => ({
 	}
 }));
 
-vi.mock('../src/ui/components/WritingJourneyBoardRenderer', () => ({
-	WritingJourneyBoardRenderer: {
-		render: vi.fn()
+vi.mock('../src/ui/components/WritingJourneyBoardRenderer', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('../src/ui/components/WritingJourneyBoardRenderer')>();
+	class MockWritingJourneyBoardRenderer extends actual.WritingJourneyBoardRenderer {
+		public static override render = vi.fn();
 	}
-}));
+	return {
+		WritingJourneyBoardRenderer: MockWritingJourneyBoardRenderer
+	};
+});
 
 vi.mock('../src/i18n', () => ({
-	t: (key: string) => key,
+	t: (key: string, vars?: Record<string, string>) => {
+		if (key === 'corkboard.filter-result-count' && vars) return `${vars.matched} / ${vars.total}`;
+		if (vars?.keyword) return `移除 ${vars.keyword}`;
+		return key;
+	},
 	getLocale: () => 'zh-CN'
 }));
 
@@ -383,10 +397,706 @@ describe('WorkbenchView', () => {
 		} as unknown as WorkbenchViewPlugin;
 	});
 
+	it('converts an ordinary wheel to horizontal scrolling only over a horizontal list', async () => {
+		const view = new WorkbenchView(mockLeaf as never, plugin);
+		await view.onOpen();
+
+		const root = view.contentEl as unknown as MockElement;
+		const row = Object.assign(root.createDiv('wn-lore-file-tabs'), {
+			nodeType: 1, scrollWidth: 240, clientWidth: 100, scrollHeight: 30, clientHeight: 30, scrollLeft: 0
+		});
+		const label = Object.assign(row.createSpan({ text: 'Example category' }), { nodeType: 1 });
+		const style = { overflowX: 'auto', overflowY: 'auto', lineHeight: '18px' };
+		(view.contentEl.ownerDocument as unknown as { defaultView: unknown }).defaultView = {
+			getComputedStyle: vi.fn(() => style)
+		};
+		const preventDefault = vi.fn();
+		const wheel = { target: label, cancelable: true, deltaMode: 1, deltaY: 3, deltaX: 0, preventDefault };
+
+		root.dispatchEvent('wheel', wheel);
+		expect(row.scrollLeft).toBe(54);
+		expect(preventDefault).toHaveBeenCalledTimes(1);
+
+		root.dispatchEvent('wheel', { ...wheel, deltaX: 20 });
+		root.dispatchEvent('wheel', { ...wheel, shiftKey: true });
+		root.dispatchEvent('wheel', { ...wheel, ctrlKey: true });
+		root.dispatchEvent('wheel', { ...wheel, defaultPrevented: true });
+		row.scrollHeight = 120;
+		root.dispatchEvent('wheel', wheel);
+		expect(row.scrollLeft).toBe(54);
+		expect(preventDefault).toHaveBeenCalledTimes(1);
+
+		const removeListener = vi.spyOn(root, 'removeEventListener');
+		await view.onClose();
+		expect(removeListener).toHaveBeenCalledWith('wheel', expect.any(Function));
+	});
+
+	it.each([
+		[{ status: 'draft' }, '草稿'],
+		[{ Status: 'Final' }, '已完稿'],
+		[{ 状态: '草稿' }, 'draft'],
+		[{}, '待写'],
+		[{ status: 'draft', Status: 'final', 状态: '已完稿' }, '草稿']
+	])('filters All Chapters by the same status property precedence as chapter cards (%j)', async (frontmatter, query) => {
+		mockApp.metadataCache.getFileCache.mockReturnValue({ frontmatter });
+		const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+		view.currentBookPath = 'NovelA';
+		view['container'] = view.contentEl;
+		view['chapterFilterQuery'] = query;
+		await view['renderBoard']();
+		expect(CorkboardGridRenderer.render).toHaveBeenCalledWith(expect.objectContaining({ files: [file1] }));
+	});
+
 	it('should return correct view type and display text', () => {
 		const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
 		expect(view.getViewType()).toBe(WORKBENCH_VIEW_TYPE);
 		expect(view.getDisplayText()).toBe('view.workbench');
+	});
+
+	it('uses the shared mention setting for the full lore graph while preserving explicit edges and nodes', async () => {
+		const source = new MockTFile('Cedar.md', 'Fiction/Lore/Cedar.md') as unknown as TFile;
+		const target = new MockTFile('Brook.md', 'Fiction/Lore/Brook.md') as unknown as TFile;
+		const ally = new MockTFile('Harbor.md', 'Fiction/Lore/Harbor.md') as unknown as TFile;
+		mockApp.vault.cachedRead.mockImplementation(async (file: TFile) =>
+			file === source ? 'Met Stream.\n### Relations\n- **Ally**: Harbor' : '');
+		mockApp.metadataCache.getFileCache.mockImplementation((file: TFile) =>
+			file === target ? { frontmatter: { aliases: ['Stream'] } } : {});
+		vi.mocked(plugin.characterManager.getEffectiveLoreFiles).mockReturnValue([source, target, ally]);
+		plugin.settings.loreBoardLayout = 'graph';
+		const settings = { loreGraphAutoLinkMentions: false, loreGraphEnableGlobal: false };
+		const manager = new RelationGraphManager(mockApp as unknown as import('obsidian').App,
+			{ settings } as unknown as import('../src/types/plugin').WebNovelAssistantPlugin);
+		let renderedData: GraphData = { nodes: [], edges: [] };
+		plugin.relationGraphManager = {
+			buildGraphData: async (file, options) => {
+				renderedData = await manager.buildGraphData(file, options);
+				// Inspect the real graph data without starting canvas animation in this test.
+				return { nodes: [], edges: [] };
+			}
+		};
+		for (const enabled of [false, true, false]) {
+			settings.loreGraphAutoLinkMentions = enabled;
+			await LoreBoardRenderer.render({
+				app: mockApp as unknown as import('obsidian').App,
+				plugin,
+				container: new MockElement() as unknown as HTMLElement,
+				files: [], currentBookPath: 'Fiction', ownerComponent: new Component()
+			});
+			expect(renderedData.nodes.map(node => node.id)).toEqual(['Cedar', 'Brook', 'Harbor']);
+			expect(renderedData.edges.filter(edge => edge.type === 'explicit')).toEqual([
+				{ source: 'Cedar', target: 'Harbor', label: 'Ally', type: 'explicit' }
+			]);
+			expect(renderedData.edges.filter(edge => edge.type === 'mention')).toEqual(enabled
+				? [{ source: 'Cedar', target: 'Brook', label: 'relation-graph.edge-mention', type: 'mention' }]
+				: []);
+		}
+	});
+
+	it('opens, updates, and cleans up LoreHoverPopover on workbench graph node hover with real identity and lifecycle', async () => {
+		vi.useFakeTimers();
+		const bodyEl = new MockElement('body');
+		const ownerWindow = Object.assign(new EventTarget(), {
+			setTimeout: (cb: () => void, ms?: number) => globalThis.setTimeout(cb, ms) as unknown as number,
+			clearTimeout: (id: number) => globalThis.clearTimeout(id),
+			requestAnimationFrame: (_cb: () => void) => 1,
+			cancelAnimationFrame: vi.fn(),
+			innerWidth: 1200,
+			innerHeight: 800
+		}) as unknown as Window & EventTarget;
+		const ownerDocument = Object.assign(new EventTarget(), {
+			defaultView: ownerWindow,
+			visibilityState: 'visible',
+			body: bodyEl,
+			addEventListener: EventTarget.prototype.addEventListener,
+			removeEventListener: EventTarget.prototype.removeEventListener
+		}) as unknown as Document & { visibilityState: string };
+		(bodyEl as unknown as { ownerDocument: Document }).ownerDocument = ownerDocument;
+
+		const originalCreateDiv = MockElement.prototype.createDiv;
+		const originalCreateEl = MockElement.prototype.createEl;
+		const originalSetCssStyles = (MockElement.prototype as unknown as { setCssStyles?: unknown }).setCssStyles;
+		const originalGetRect = (MockElement.prototype as unknown as { getBoundingClientRect?: unknown }).getBoundingClientRect;
+		const originalGetContext = (MockElement.prototype as unknown as { getContext?: unknown }).getContext;
+		const originalMatches = (MockElement.prototype as unknown as { matches?: unknown }).matches;
+
+		MockElement.prototype.createDiv = function (this: MockElement, opts?: string | { cls?: string; text?: string }) {
+			const child = originalCreateDiv.call(this, opts);
+			(child as unknown as { ownerDocument: Document }).ownerDocument =
+				(this as unknown as { ownerDocument?: Document }).ownerDocument ?? ownerDocument;
+			return child;
+		};
+		MockElement.prototype.createEl = function (this: MockElement, tag: string, opts?: { cls?: string; text?: string; type?: string; value?: string }) {
+			const child = originalCreateEl.call(this, tag, opts);
+			(child as unknown as { ownerDocument: Document }).ownerDocument =
+				(this as unknown as { ownerDocument?: Document }).ownerDocument ?? ownerDocument;
+			return child;
+		};
+		(MockElement.prototype as unknown as { setCssStyles: (s: Record<string, string>) => void }).setCssStyles = vi.fn();
+		(MockElement.prototype as unknown as { getBoundingClientRect: () => DOMRect }).getBoundingClientRect = () => ({
+			left: 0, top: 0, right: 600, bottom: 400, width: 600, height: 400, x: 0, y: 0, toJSON: () => ({})
+		});
+		(MockElement.prototype as unknown as { getContext: () => unknown }).getContext = () => ({
+			clearRect: vi.fn(), save: vi.fn(), restore: vi.fn(), scale: vi.fn(), translate: vi.fn(),
+			beginPath: vi.fn(), arc: vi.fn(), fill: vi.fn(), stroke: vi.fn(), fillText: vi.fn(), measureText: () => ({ width: 20 })
+		});
+		(MockElement.prototype as unknown as { matches: () => boolean }).matches = () => false;
+
+		const originalResizeObserver = (globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserver;
+		const originalMutationObserver = (globalThis as unknown as { MutationObserver?: unknown }).MutationObserver;
+		vi.stubGlobal('ResizeObserver', class {
+			observe = vi.fn();
+			disconnect = vi.fn();
+		});
+		vi.stubGlobal('MutationObserver', class {
+			observe = vi.fn();
+			disconnect = vi.fn();
+		});
+
+		const buildCardSpy = vi.spyOn(LoreCardRenderer, 'buildCardDOM').mockResolvedValue(undefined);
+		try {
+			const cedarFile = new MockTFile('Cedar.md', 'Fiction/Lore/Cedar.md') as unknown as TFile;
+			const duplicateNameFile = new MockTFile('OtherCedar.md', 'Fiction/Lore/OtherCedar.md') as unknown as TFile;
+			const borrowedFile = new MockTFile('Alder.md', 'SeriesOther/Lore/Alder.md') as unknown as TFile;
+
+			const cedarNode: GraphNode = {
+				id: 'Cedar', heading: 'Cedar', file: cedarFile, sourcePath: cedarFile.path,
+				x: 300, y: 200, vx: 0, vy: 0, pinned: false
+			};
+			const alderNode: GraphNode = {
+				id: 'Alder', heading: 'Alder', file: borrowedFile, sourcePath: borrowedFile.path,
+				x: 380, y: 200, vx: 0, vy: 0, pinned: false
+			};
+
+			plugin.settings.loreBoardLayout = 'graph';
+			plugin.settings.enableLorePopover = true;
+			vi.mocked(plugin.characterManager.getEffectiveLoreFiles).mockReturnValue([cedarFile, borrowedFile]);
+			vi.mocked(plugin.characterManager.getCharactersForBook).mockReturnValue(['Cedar', 'Alder']);
+			vi.mocked(plugin.characterManager.getCharacterFile).mockImplementation((_book: string, name: string) => {
+				if (name === 'Cedar') return { file: duplicateNameFile, heading: 'Cedar' };
+				return null;
+			});
+			(plugin.characterManager as unknown as { isBorrowedLoreEntry: (entry: { file: TFile }, book?: string) => boolean }).isBorrowedLoreEntry =
+				(entry) => entry.file.path === borrowedFile.path;
+			(plugin.characterManager as unknown as { updateLoreEntry: ReturnType<typeof vi.fn> }).updateLoreEntry = vi.fn();
+
+			plugin.relationGraphManager = {
+				buildGraphData: vi.fn(async () => ({
+					nodes: [cedarNode, alderNode],
+					edges: []
+				}))
+			};
+
+			const registerCallbacks: Array<() => void> = [];
+			const ownerComponent = {
+				load: vi.fn(),
+				unload: () => {
+					for (const cb of [...registerCallbacks]) cb();
+				},
+				register: (cb: () => void) => { registerCallbacks.push(cb); },
+				registerEvent: vi.fn()
+			} as unknown as Component;
+
+			const rootContainer = new MockElement('wn-board-host');
+			(rootContainer as unknown as { ownerDocument: Document }).ownerDocument = ownerDocument;
+
+			await LoreBoardRenderer.render({
+				app: mockApp as unknown as import('obsidian').App,
+				plugin,
+				container: rootContainer as unknown as HTMLElement,
+				files: [],
+				currentBookPath: 'Fiction',
+				ownerComponent
+			});
+
+			const canvas = rootContainer.querySelector('.wn-lore-graph-canvas')!;
+			expect(canvas).not.toBeNull();
+			// Reset randomized/circular coordinates to deterministic positions matching scale=2.2 (<=6 nodes), center=(300,200)
+			cedarNode.x = 300;
+			cedarNode.y = 200;
+			alderNode.x = 340;
+			alderNode.y = 200;
+
+			// 1. Hover Cedar (300,200) for 1000ms -> uses real cedarFile, NOT duplicateNameFile
+			canvas.dispatchEvent('mousemove', { clientX: 300, clientY: 200 });
+			vi.advanceTimersByTime(500);
+			canvas.dispatchEvent('mousemove', { clientX: 301, clientY: 201 });
+			vi.advanceTimersByTime(499);
+			expect(buildCardSpy).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(1);
+			await Promise.resolve();
+			await Promise.resolve();
+
+			expect(buildCardSpy).toHaveBeenCalledTimes(1);
+			const firstEntry = buildCardSpy.mock.calls[0][1] as { file: { path: string }; heading: string };
+			expect(firstEntry.file.path).toBe(cedarFile.path);
+			expect(firstEntry.heading).toBe('Cedar');
+			expect(buildCardSpy.mock.calls[0][4]).toEqual(expect.objectContaining({ hideEditButton: false }));
+
+			// 2. Wheel zoom cancels active preview
+			canvas.dispatchEvent('wheel', { deltaY: -100, clientX: 300, clientY: 200, preventDefault: vi.fn() });
+			expect(bodyEl.querySelectorAll('.wn-lore-hover-popover')).toHaveLength(0);
+
+			// 3. Hover borrowed node Alder -> hides edit button
+			buildCardSpy.mockClear();
+			// After wheel step zoom (+10%), scale=2.42, panX/Y=0 -> screenX = (340-300)*2.42 + 300 = 396.8
+			canvas.dispatchEvent('mousemove', { clientX: 397, clientY: 200 });
+			vi.advanceTimersByTime(1000);
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(buildCardSpy).toHaveBeenCalledWith(
+				expect.anything(),
+				expect.objectContaining({ file: borrowedFile, heading: 'Alder' }),
+				expect.anything(),
+				expect.anything(),
+				expect.objectContaining({ hideEditButton: true })
+			);
+
+			// 4. Unloading ownerComponent removes anchor/popover and prevents late async attachment
+			let resolveLate!: () => void;
+			buildCardSpy.mockImplementationOnce(() => new Promise<void>(resolve => { resolveLate = resolve; }));
+			canvas.dispatchEvent('mousemove', { clientX: 300, clientY: 200 });
+			vi.advanceTimersByTime(1000);
+			ownerComponent.unload();
+			resolveLate();
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(bodyEl.querySelectorAll('.wn-lore-hover-popover')).toHaveLength(0);
+			expect(rootContainer.querySelectorAll('.wn-graph-hover-anchor')).toHaveLength(0);
+		} finally {
+			LoreHoverPopover.closeAll();
+			buildCardSpy.mockRestore();
+			MockElement.prototype.createDiv = originalCreateDiv;
+			MockElement.prototype.createEl = originalCreateEl;
+			(MockElement.prototype as unknown as { setCssStyles?: unknown }).setCssStyles = originalSetCssStyles;
+			(MockElement.prototype as unknown as { getBoundingClientRect?: unknown }).getBoundingClientRect = originalGetRect;
+			(MockElement.prototype as unknown as { getContext?: unknown }).getContext = originalGetContext;
+			(MockElement.prototype as unknown as { matches?: unknown }).matches = originalMatches;
+			(globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserver = originalResizeObserver;
+			(globalThis as unknown as { MutationObserver?: unknown }).MutationObserver = originalMutationObserver;
+			vi.useRealTimers();
+		}
+	});
+
+	it('coalesces lore save bursts and updates mounted workbench lore graph in place without replacing canvas or moving converged nodes', async () => {
+		vi.useFakeTimers();
+		const vaultHandlers: Record<string, Array<(...args: unknown[]) => void>> = {};
+		const metadataHandlers: Record<string, Array<(...args: unknown[]) => void>> = {};
+		const workspaceHandlers: Record<string, Array<(...args: unknown[]) => void>> = {};
+
+		mockApp.vault.on.mockImplementation((event: string, cb: (...args: unknown[]) => void) => {
+			if (!vaultHandlers[event]) vaultHandlers[event] = [];
+			vaultHandlers[event].push(cb);
+			return { event };
+		});
+		mockApp.metadataCache.on.mockImplementation((event: string, cb: (...args: unknown[]) => void) => {
+			if (!metadataHandlers[event]) metadataHandlers[event] = [];
+			metadataHandlers[event].push(cb);
+			return { event };
+		});
+		mockApp.workspace.on.mockImplementation((event: string, cb: (...args: unknown[]) => void) => {
+			if (!workspaceHandlers[event]) workspaceHandlers[event] = [];
+			workspaceHandlers[event].push(cb);
+			return { event };
+		});
+
+		const bodyEl = new MockElement('body');
+		let rafIdCounter = 1;
+		const scheduledRafs = new Map<number, () => void>();
+		const ownerWindow = Object.assign(new EventTarget(), {
+			createDiv: () => new MockElement('div'),
+			createFragment: () => new MockElement(''),
+			setTimeout: (cb: () => void, ms?: number) => globalThis.setTimeout(cb, ms) as unknown as number,
+			clearTimeout: (id: number) => globalThis.clearTimeout(id),
+			requestAnimationFrame: (cb: () => void) => {
+				const id = rafIdCounter++;
+				scheduledRafs.set(id, cb);
+				return id;
+			},
+			cancelAnimationFrame: (id: number) => {
+				scheduledRafs.delete(id);
+			},
+			devicePixelRatio: 1
+		}) as unknown as Window & EventTarget & { createDiv: () => MockElement; createFragment: () => MockElement };
+		const flushRafFrames = (maxFrames = 200) => {
+			let frames = 0;
+			while (scheduledRafs.size > 0 && frames < maxFrames) {
+				const batch = Array.from(scheduledRafs.entries());
+				scheduledRafs.clear();
+				for (const [, cb] of batch) cb();
+				frames++;
+			}
+			return frames;
+		};
+
+		const ownerDocument = Object.assign(new EventTarget(), {
+			defaultView: ownerWindow,
+			win: ownerWindow,
+			visibilityState: 'visible',
+			body: bodyEl,
+			addEventListener: EventTarget.prototype.addEventListener,
+			removeEventListener: EventTarget.prototype.removeEventListener
+		}) as unknown as Document & { visibilityState: string };
+		(bodyEl as unknown as { ownerDocument: Document }).ownerDocument = ownerDocument;
+
+		const originalCreateDiv = MockElement.prototype.createDiv;
+		const originalCreateEl = MockElement.prototype.createEl;
+		const originalSetCssStyles = (MockElement.prototype as unknown as { setCssStyles?: unknown }).setCssStyles;
+		const originalGetRect = (MockElement.prototype as unknown as { getBoundingClientRect?: unknown }).getBoundingClientRect;
+		const originalGetContext = (MockElement.prototype as unknown as { getContext?: unknown }).getContext;
+		const originalResizeObserver = (globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserver;
+		const originalGetComputedStyle = (globalThis as unknown as { getComputedStyle?: unknown }).getComputedStyle;
+
+		MockElement.prototype.createDiv = function (this: MockElement, opts?: string | { cls?: string; text?: string }) {
+			const child = originalCreateDiv.call(this, opts);
+			(child as unknown as { ownerDocument: Document }).ownerDocument =
+				(this as unknown as { ownerDocument?: Document }).ownerDocument ?? ownerDocument;
+			return child;
+		};
+		MockElement.prototype.createEl = function (this: MockElement, tag: string, opts?: { cls?: string; text?: string; type?: string; value?: string }) {
+			const child = originalCreateEl.call(this, tag, opts);
+			(child as unknown as { ownerDocument: Document }).ownerDocument =
+				(this as unknown as { ownerDocument?: Document }).ownerDocument ?? ownerDocument;
+			return child;
+		};
+		(MockElement.prototype as unknown as { setCssStyles: (s: Record<string, string>) => void }).setCssStyles = vi.fn();
+		(MockElement.prototype as unknown as { getBoundingClientRect: () => DOMRect }).getBoundingClientRect = () => ({
+			left: 0, top: 0, right: 600, bottom: 400, width: 600, height: 400, x: 0, y: 0, toJSON: () => ({})
+		});
+		(MockElement.prototype as unknown as { getContext: () => unknown }).getContext = () => ({
+			clearRect: vi.fn(), save: vi.fn(), restore: vi.fn(), scale: vi.fn(), translate: vi.fn(),
+			beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), quadraticCurveTo: vi.fn(),
+			closePath: vi.fn(), clip: vi.fn(), arc: vi.fn(), fill: vi.fn(), stroke: vi.fn(),
+			fillRect: vi.fn(), strokeRect: vi.fn(), fillText: vi.fn(), strokeText: vi.fn(), setLineDash: vi.fn(),
+			measureText: () => ({ width: 20 }),
+			createLinearGradient: () => ({ addColorStop: vi.fn() })
+		});
+		vi.stubGlobal('ResizeObserver', class {
+			observe = vi.fn();
+			disconnect = vi.fn();
+		});
+		vi.stubGlobal('getComputedStyle', () => ({ getPropertyValue: () => '' }));
+
+		const debounceManager = new AdaptiveDebounceManager();
+		const renderSpy = vi.spyOn(GraphRenderer, 'render');
+		const buildOffsetsSpy = vi.spyOn(GraphRenderer, 'buildEdgeOffsets');
+
+		try {
+			const loreFile = new MockTFile('Cast.md', 'NovelA/设定/Cast.md') as unknown as TFile;
+			const borrowedFile = new MockTFile('Shared.md', 'NovelB/设定/公共设定/Shared.md') as unknown as TFile;
+			plugin.settings.corkboardSortMode = 'lore';
+			plugin.settings.loreBoardLayout = 'graph';
+			plugin.adaptiveDebounceManager = debounceManager;
+			vi.mocked(plugin.characterManager.getEffectiveLoreFiles).mockReturnValue([loreFile, borrowedFile]);
+			vi.mocked(plugin.characterManager.getCharactersForBook).mockReturnValue(['Alpha', 'Beta', 'Gamma']);
+			vi.mocked(plugin.characterManager.getLoreEntriesInFileOrder).mockReturnValue([
+				{ file: loreFile, heading: 'Alpha' },
+				{ file: loreFile, heading: 'Beta' },
+				{ file: borrowedFile, heading: 'Gamma' }
+			]);
+
+			let edges: GraphData['edges'] = [
+				{ source: 'Alpha', target: 'Beta', label: 'Ally', type: 'explicit' }
+			];
+			const buildGraphData = vi.fn(async (): Promise<GraphData> => ({
+				nodes: [
+					{ id: 'Alpha', heading: 'Alpha', file: loreFile, sourcePath: loreFile.path, x: 0, y: 0, vx: 0, vy: 0, pinned: false, isProtagonist: true },
+					{ id: 'Beta', heading: 'Beta', file: loreFile, sourcePath: loreFile.path, x: 0, y: 0, vx: 0, vy: 0, pinned: false },
+					{ id: 'Gamma', heading: 'Gamma', file: borrowedFile, sourcePath: borrowedFile.path, x: 0, y: 0, vx: 0, vy: 0, pinned: false }
+				],
+				edges: edges.map(e => ({ ...e }))
+			}));
+			plugin.relationGraphManager = { buildGraphData };
+
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			(view.containerEl as unknown as { ownerDocument: Document }).ownerDocument = ownerDocument;
+			(view.contentEl as unknown as { ownerDocument: Document }).ownerDocument = ownerDocument;
+			view.currentBookPath = 'NovelA';
+			await view.onOpen();
+
+			// Converge initial physics completely
+			flushRafFrames(250);
+			expect(scheduledRafs.size).toBe(0);
+
+			const initialCanvas = view.contentEl.querySelector('.wn-lore-graph-canvas');
+			expect(initialCanvas).not.toBeNull();
+			expect(renderSpy).toHaveBeenCalled();
+
+			const lastInitialCall = renderSpy.mock.calls[renderSpy.mock.calls.length - 1];
+			const initialLayout = lastInitialCall[3];
+			const initialState = lastInitialCall[4];
+			const snapshotCoords = initialLayout.nodes.map(n => ({ id: n.id, x: n.x, y: n.y }));
+
+			// Adjust pan/zoom to verify transform preservation
+			initialState.scale = 1.45;
+			initialState.panX = 33;
+			initialState.panY = -27;
+
+			buildGraphData.mockClear();
+			renderSpy.mockClear();
+			buildOffsetsSpy.mockClear();
+
+			// Simulate one modal relation save burst: modify + immediate lore-updated + metadata changed + 300ms incremental lore-updated
+			edges = [
+				{ source: 'Alpha', target: 'Beta', label: 'Mentor', type: 'explicit' },
+				{ source: 'Beta', target: 'Gamma', label: 'Rival', type: 'explicit' }
+			];
+			vaultHandlers['modify']?.forEach(cb => cb(loreFile));
+			workspaceHandlers['webnovel-workbench-lore-updated']?.forEach(cb => cb());
+			metadataHandlers['changed']?.forEach(cb => cb(loreFile));
+			vi.advanceTimersByTime(300);
+			workspaceHandlers['webnovel-workbench-lore-updated']?.forEach(cb => cb());
+
+			// Must not have rebuilt before trailing debounce finishes
+			expect(buildGraphData).not.toHaveBeenCalled();
+
+			// Advance past trailing debounce window and flush microtasks + rAF
+			await vi.advanceTimersByTimeAsync(600);
+			const paintedFrames = flushRafFrames(50);
+
+			// Coalesced into a single graph rebuild, same canvas DOM node, single repaint, zero node movement
+			expect(buildGraphData).toHaveBeenCalledTimes(1);
+			expect(view.contentEl.querySelector('.wn-lore-graph-canvas')).toBe(initialCanvas);
+			expect(paintedFrames).toBe(1);
+			expect(renderSpy).toHaveBeenCalledTimes(1);
+			expect(buildOffsetsSpy).toHaveBeenCalledTimes(1);
+
+			const afterLayout = renderSpy.mock.calls[0][3];
+			const afterState = renderSpy.mock.calls[0][4];
+			expect(afterLayout).toBe(initialLayout);
+			expect(afterLayout.nodes.map(n => ({ id: n.id, x: n.x, y: n.y }))).toEqual(snapshotCoords);
+			expect(afterState.scale).toBe(1.45);
+			expect(afterState.panX).toBe(33);
+			expect(afterState.panY).toBe(-27);
+			expect(afterLayout.edges).toEqual(edges);
+
+			// Subsequent equivalent notification (e.g. borrowed file metadata change with identical data) must no-op on render
+			buildGraphData.mockClear();
+			renderSpy.mockClear();
+			buildOffsetsSpy.mockClear();
+			vaultHandlers['modify']?.forEach(cb => cb(borrowedFile));
+			await vi.advanceTimersByTimeAsync(600);
+			flushRafFrames(20);
+			expect(buildGraphData).toHaveBeenCalledTimes(1);
+			expect(renderSpy).not.toHaveBeenCalled();
+			expect(buildOffsetsSpy).not.toHaveBeenCalled();
+
+			// Closing while a refresh is pending must cancel it cleanly
+			buildGraphData.mockClear();
+			workspaceHandlers['webnovel-workbench-lore-updated']?.forEach(cb => cb());
+			await view.onClose();
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(buildGraphData).not.toHaveBeenCalled();
+		} finally {
+			debounceManager.destroy();
+			renderSpy.mockRestore();
+			buildOffsetsSpy.mockRestore();
+			MockElement.prototype.createDiv = originalCreateDiv;
+			MockElement.prototype.createEl = originalCreateEl;
+			(MockElement.prototype as unknown as { setCssStyles?: unknown }).setCssStyles = originalSetCssStyles;
+			(MockElement.prototype as unknown as { getBoundingClientRect?: unknown }).getBoundingClientRect = originalGetRect;
+			(MockElement.prototype as unknown as { getContext?: unknown }).getContext = originalGetContext;
+			(globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserver = originalResizeObserver;
+			(globalThis as unknown as { getComputedStyle?: unknown }).getComputedStyle = originalGetComputedStyle;
+			vi.useRealTimers();
+		}
+	});
+
+	it('handles filter count updates, empty/no-results transitions, and stale delayed refreshes on workbench lore graph', async () => {
+		vi.useFakeTimers();
+		const workspaceHandlers: Record<string, Array<(...args: unknown[]) => void>> = {};
+		mockApp.workspace.on.mockImplementation((event: string, cb: (...args: unknown[]) => void) => {
+			if (!workspaceHandlers[event]) workspaceHandlers[event] = [];
+			workspaceHandlers[event].push(cb);
+			return { event };
+		});
+
+		const bodyEl = new MockElement('body');
+		const ownerWindow = Object.assign(new EventTarget(), {
+			createDiv: () => new MockElement('div'),
+			createFragment: () => new MockElement(''),
+			setTimeout: (cb: () => void, ms?: number) => globalThis.setTimeout(cb, ms) as unknown as number,
+			clearTimeout: (id: number) => globalThis.clearTimeout(id),
+			requestAnimationFrame: (_cb: () => void) => 1,
+			cancelAnimationFrame: vi.fn(),
+			devicePixelRatio: 1
+		}) as unknown as Window & EventTarget & { createDiv: () => MockElement; createFragment: () => MockElement };
+		const ownerDocument = Object.assign(new EventTarget(), {
+			defaultView: ownerWindow,
+			win: ownerWindow,
+			visibilityState: 'visible',
+			body: bodyEl,
+			addEventListener: EventTarget.prototype.addEventListener,
+			removeEventListener: EventTarget.prototype.removeEventListener
+		}) as unknown as Document & { visibilityState: string };
+		(bodyEl as unknown as { ownerDocument: Document }).ownerDocument = ownerDocument;
+
+		const originalCreateDiv = MockElement.prototype.createDiv;
+		const originalCreateEl = MockElement.prototype.createEl;
+		const originalSetCssStyles = (MockElement.prototype as unknown as { setCssStyles?: unknown }).setCssStyles;
+		const originalGetRect = (MockElement.prototype as unknown as { getBoundingClientRect?: unknown }).getBoundingClientRect;
+		const originalGetContext = (MockElement.prototype as unknown as { getContext?: unknown }).getContext;
+		const originalResizeObserver = (globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserver;
+
+		MockElement.prototype.createDiv = function (this: MockElement, opts?: string | { cls?: string; text?: string }) {
+			const child = originalCreateDiv.call(this, opts);
+			(child as unknown as { ownerDocument: Document }).ownerDocument =
+				(this as unknown as { ownerDocument?: Document }).ownerDocument ?? ownerDocument;
+			return child;
+		};
+		MockElement.prototype.createEl = function (this: MockElement, tag: string, opts?: { cls?: string; text?: string; type?: string; value?: string }) {
+			const child = originalCreateEl.call(this, tag, opts);
+			(child as unknown as { ownerDocument: Document }).ownerDocument =
+				(this as unknown as { ownerDocument?: Document }).ownerDocument ?? ownerDocument;
+			return child;
+		};
+		(MockElement.prototype as unknown as { setCssStyles: (s: Record<string, string>) => void }).setCssStyles = vi.fn();
+		(MockElement.prototype as unknown as { getBoundingClientRect: () => DOMRect }).getBoundingClientRect = () => ({
+			left: 0, top: 0, right: 600, bottom: 400, width: 600, height: 400, x: 0, y: 0, toJSON: () => ({})
+		});
+		(MockElement.prototype as unknown as { getContext: () => unknown }).getContext = () => ({
+			clearRect: vi.fn(), save: vi.fn(), restore: vi.fn(), scale: vi.fn(), translate: vi.fn(),
+			beginPath: vi.fn(), arc: vi.fn(), fill: vi.fn(), stroke: vi.fn(), fillText: vi.fn(),
+			measureText: () => ({ width: 20 })
+		});
+		vi.stubGlobal('ResizeObserver', class {
+			observe = vi.fn();
+			disconnect = vi.fn();
+		});
+
+		const debounceManager = new AdaptiveDebounceManager();
+		try {
+			const loreFileA = new MockTFile('CastA.md', 'NovelA/设定/CastA.md') as unknown as TFile;
+			const loreFileB = new MockTFile('CastB.md', 'NovelB/设定/CastB.md') as unknown as TFile;
+			let loreContentA = '## Alpha\nHeroic scout\n## Beta\nQuiet scholar';
+			mockApp.vault.cachedRead.mockImplementation(async (file: TFile) => (file === loreFileA ? loreContentA : '## Gamma\nTraveler'));
+
+			let effectiveFilesA: TFile[] = [loreFileA];
+			let entriesA = [
+				{ file: loreFileA, heading: 'Alpha' },
+				{ file: loreFileA, heading: 'Beta' }
+			];
+			plugin.settings.corkboardSortMode = 'lore';
+			plugin.settings.loreBoardLayout = 'graph';
+			plugin.adaptiveDebounceManager = debounceManager;
+			vi.mocked(plugin.characterManager.getEffectiveLoreFiles).mockImplementation((bookPath: string) =>
+				bookPath === 'NovelB' ? [loreFileB] : effectiveFilesA
+			);
+			vi.mocked(plugin.characterManager.getCharactersForBook).mockImplementation((bookPath: string) =>
+				bookPath === 'NovelB' ? ['Gamma'] : entriesA.map(e => e.heading)
+			);
+			vi.mocked(plugin.characterManager.getLoreEntriesInFileOrder).mockImplementation((bookPath: string) =>
+				bookPath === 'NovelB' ? [{ file: loreFileB, heading: 'Gamma' }] : entriesA
+			);
+
+			let pendingBuildResolve: ((data: GraphData) => void) | null = null;
+			let deferNextBuild = false;
+			plugin.relationGraphManager = {
+				buildGraphData: vi.fn((file: TFile): Promise<GraphData> => {
+					if (deferNextBuild) {
+						deferNextBuild = false;
+						return new Promise<GraphData>(resolve => {
+							pendingBuildResolve = resolve;
+						});
+					}
+					if (file === loreFileB) {
+						return Promise.resolve({
+							nodes: [{ id: 'Gamma', heading: 'Gamma', file: loreFileB, sourcePath: loreFileB.path, x: 0, y: 0, vx: 0, vy: 0, pinned: false }],
+							edges: []
+						});
+					}
+					return Promise.resolve({
+						nodes: entriesA.map(e => ({ id: e.heading, heading: e.heading, file: loreFileA, sourcePath: loreFileA.path, x: 0, y: 0, vx: 0, vy: 0, pinned: false })),
+						edges: []
+					});
+				})
+			};
+
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			(view.containerEl as unknown as { ownerDocument: Document }).ownerDocument = ownerDocument;
+			(view.contentEl as unknown as { ownerDocument: Document }).ownerDocument = ownerDocument;
+			view.currentBookPath = 'NovelA';
+			(view as unknown as { loreFilterQuery: string }).loreFilterQuery = 'heroic';
+			await view.onOpen();
+
+			const initialCanvas = view.contentEl.querySelector('.wn-lore-graph-canvas');
+			expect(initialCanvas).not.toBeNull();
+			expect(view.contentEl.querySelector('.wn-workbench-filter-count')?.textContent).toBe('1 / 2');
+
+			// 1. In-place filter count update when second entry now matches query
+			loreContentA = '## Alpha\nHeroic scout\n## Beta\nHeroic scholar';
+			workspaceHandlers['webnovel-workbench-lore-updated']?.forEach(cb => cb());
+			await vi.advanceTimersByTimeAsync(600);
+			expect(view.contentEl.querySelector('.wn-lore-graph-canvas')).toBe(initialCanvas);
+			expect(view.contentEl.querySelector('.wn-workbench-filter-count')?.textContent).toBe('2 / 2');
+
+			// 2. Transition to filter-no-results falls back to full board rebuild and clears mounted graph
+			loreContentA = '## Alpha\nPlain scout\n## Beta\nPlain scholar';
+			workspaceHandlers['webnovel-workbench-lore-updated']?.forEach(cb => cb());
+			await vi.advanceTimersByTimeAsync(600);
+			expect(view.contentEl.querySelector('.wn-lore-graph-canvas')).toBeNull();
+			expect(view.contentEl.querySelector('.wn-corkboard-empty-msg')?.textContent).toBe('corkboard.filter-no-results');
+
+			// 3. Recovery from filter-no-results mounts graph again
+			loreContentA = '## Alpha\nHeroic scout\n## Beta\nPlain scholar';
+			workspaceHandlers['webnovel-workbench-lore-updated']?.forEach(cb => cb());
+			await vi.advanceTimersByTimeAsync(600);
+			const recoveredCanvas = view.contentEl.querySelector('.wn-lore-graph-canvas');
+			expect(recoveredCanvas).not.toBeNull();
+
+			// 4. Transition to no-data falls back to full board rebuild and recovers when data returns
+			(view as unknown as { loreFilterQuery: string }).loreFilterQuery = '';
+			await view.reloadBoard();
+			effectiveFilesA = [];
+			entriesA = [];
+			workspaceHandlers['webnovel-workbench-lore-updated']?.forEach(cb => cb());
+			await vi.advanceTimersByTimeAsync(600);
+			expect(view.contentEl.querySelector('.wn-lore-graph-canvas')).toBeNull();
+			expect(view.contentEl.querySelector('.wn-corkboard-empty-msg')?.textContent).toBe('corkboard.no-lore');
+
+			effectiveFilesA = [loreFileA];
+			entriesA = [{ file: loreFileA, heading: 'Alpha' }];
+			workspaceHandlers['webnovel-workbench-lore-updated']?.forEach(cb => cb());
+			await vi.advanceTimersByTimeAsync(600);
+			const restoredCanvas = view.contentEl.querySelector('.wn-lore-graph-canvas');
+			expect(restoredCanvas).not.toBeNull();
+
+			// A newer notification makes the pending result stale before its own timer fires.
+			deferNextBuild = true;
+			workspaceHandlers['webnovel-workbench-lore-updated']?.forEach(cb => cb());
+			await vi.advanceTimersByTimeAsync(600);
+			expect(pendingBuildResolve).not.toBeNull();
+			workspaceHandlers['webnovel-workbench-lore-updated']?.forEach(cb => cb());
+			pendingBuildResolve!({ nodes: [], edges: [] });
+			await vi.advanceTimersByTimeAsync(600);
+			expect(view.contentEl.querySelector('.wn-lore-graph-canvas')).toBe(restoredCanvas);
+
+			// 5. Delayed in-flight refresh from NovelA must be ignored after switching to NovelB
+			deferNextBuild = true;
+			workspaceHandlers['webnovel-workbench-lore-updated']?.forEach(cb => cb());
+			await vi.advanceTimersByTimeAsync(600);
+			expect(pendingBuildResolve).not.toBeNull();
+
+			view.setBookPath('NovelB');
+			await vi.advanceTimersByTimeAsync(0);
+			const novelBCanvas = view.contentEl.querySelector('.wn-lore-graph-canvas');
+			expect(novelBCanvas).not.toBeNull();
+
+			// Resolve stale NovelA refresh with empty data: must NOT wipe NovelB canvas
+			pendingBuildResolve!({ nodes: [], edges: [] });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(view.contentEl.querySelector('.wn-lore-graph-canvas')).toBe(novelBCanvas);
+
+			await view.onClose();
+		} finally {
+			debounceManager.destroy();
+			MockElement.prototype.createDiv = originalCreateDiv;
+			MockElement.prototype.createEl = originalCreateEl;
+			(MockElement.prototype as unknown as { setCssStyles?: unknown }).setCssStyles = originalSetCssStyles;
+			(MockElement.prototype as unknown as { getBoundingClientRect?: unknown }).getBoundingClientRect = originalGetRect;
+			(MockElement.prototype as unknown as { getContext?: unknown }).getContext = originalGetContext;
+			(globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserver = originalResizeObserver;
+			vi.useRealTimers();
+		}
 	});
 
 	it('initializes a new workbench using status memory before broadcasting its selected work', async () => {
@@ -1690,7 +2400,7 @@ describe('WorkbenchView', () => {
 			expect(WritingJourneyBoardRenderer.render).toHaveBeenCalledWith(
 				expect.objectContaining({
 					currentBookPath: 'NovelA',
-					query: '',
+					query: [],
 					isDescending: true
 				})
 			);
@@ -2060,6 +2770,22 @@ describe('WorkbenchView', () => {
 				query: '划痕'
 			});
 			expect(noMatch).toEqual([]);
+
+			// 5. Array tokens AND together preserving phrases
+			const arrayMatch = ForeshadowingBoardRenderer.filterEntries(entries, {
+				query: ['密室钥匙', '线索']
+			});
+			expect(arrayMatch.map(e => e.description)).toEqual(['密室钥匙伏笔']);
+
+			const arrayNoMatch = ForeshadowingBoardRenderer.filterEntries(entries, {
+				query: ['密室钥匙', '不存在']
+			});
+			expect(arrayNoMatch).toEqual([]);
+
+			const normalizedEntry = { ...entries[0], description: 'Signal RED' };
+			expect(ForeshadowingBoardRenderer.filterEntries([normalizedEntry], {
+				query: ['ＳＩＧＮＡＬ', 'red']
+			})).toEqual([normalizedEntry]);
 		});
 	});
 
@@ -2897,6 +3623,391 @@ describe('WorkbenchView', () => {
 				globalFragSpy.mockRestore();
 				await view.onClose();
 			}
+		});
+	});
+
+	describe('Workbench search tags & history', () => {
+		it('commits trimmed draft as tag on Enter, clears draft, and retains focus via RAF', async () => {
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			await view.onOpen();
+			view.currentBookPath = 'NovelA';
+			const c1 = new MockTFile('第一章.md', 'NovelA/第一章.md');
+			plugin.getTrackedMarkdownFiles = vi.fn().mockReturnValue([c1]);
+			(mockApp.vault.getAbstractFileByPath as ReturnType<typeof vi.fn>).mockReturnValue(c1);
+
+			await (view as unknown as { renderBoard: () => Promise<void> }).renderBoard();
+
+			let input = view.contentEl.querySelector('.wn-workbench-filter-input') as unknown as MockElement;
+			expect(input).not.toBeNull();
+
+			// Enter with text commits tag
+			input.value = '  第一章  ';
+			input.dispatchEvent('keydown', {
+				key: 'Enter',
+				preventDefault: vi.fn(),
+				isComposing: false
+			});
+			await new Promise(r => setTimeout(r, 10));
+
+			const tags = view.contentEl.querySelectorAll('.wn-workbench-filter-tag');
+			expect(tags).toHaveLength(1);
+			expect(tags[0].querySelector('.wn-workbench-filter-tag-text')?.textContent).toContain('第一章');
+
+			// Acquire current input after render and verify cleared draft and focus restoration
+			input = view.contentEl.querySelector('.wn-workbench-filter-input') as unknown as MockElement;
+			expect(input.value).toBe('');
+			expect(input.focus).toHaveBeenCalled();
+		});
+
+		it('ignores empty and normalized duplicate tags on Enter', async () => {
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			await view.onOpen();
+			view.currentBookPath = 'NovelA';
+			await (view as unknown as { renderBoard: () => Promise<void> }).renderBoard();
+
+			let input = view.contentEl.querySelector('.wn-workbench-filter-input') as unknown as MockElement;
+
+			// Empty enter
+			input.value = '   ';
+			input.dispatchEvent('keydown', {
+				key: 'Enter',
+				preventDefault: vi.fn(),
+				isComposing: false
+			});
+			await new Promise(r => setTimeout(r, 10));
+			expect(view.contentEl.querySelectorAll('.wn-workbench-filter-tag')).toHaveLength(0);
+
+			// First commit
+			input.value = 'TagA';
+			input.dispatchEvent('keydown', { key: 'Enter', preventDefault: vi.fn(), isComposing: false });
+			await new Promise(r => setTimeout(r, 10));
+			expect(view.contentEl.querySelectorAll('.wn-workbench-filter-tag')).toHaveLength(1);
+
+			// Duplicate commit with different case/spacing
+			input = view.contentEl.querySelector('.wn-workbench-filter-input') as unknown as MockElement;
+			input.value = '  taga  ';
+			input.dispatchEvent('keydown', { key: 'Enter', preventDefault: vi.fn(), isComposing: false });
+			await new Promise(r => setTimeout(r, 10));
+			expect(view.contentEl.querySelectorAll('.wn-workbench-filter-tag')).toHaveLength(1);
+		});
+
+		it('preserves phrase matching before and after Enter, and combines multiple tags with AND', async () => {
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			await view.onOpen();
+			view.currentBookPath = 'NovelA';
+			const c1 = new MockTFile('red blue note.md', 'NovelA/red blue note.md');
+			const c2 = new MockTFile('red note.md', 'NovelA/red note.md');
+			const c3 = new MockTFile('blue note.md', 'NovelA/blue note.md');
+			plugin.getTrackedMarkdownFiles = vi.fn().mockReturnValue([c1, c2, c3]);
+			(mockApp.vault.getAbstractFileByPath as ReturnType<typeof vi.fn>).mockImplementation((p: string) => {
+				if (p.includes('red blue note')) return c1;
+				if (p.includes('red note')) return c2;
+				if (p.includes('blue note')) return c3;
+				return null;
+			});
+
+			await (view as unknown as { renderBoard: () => Promise<void> }).renderBoard();
+
+			// 1. Draft before Enter: 'red blue' phrase matching
+			let input = view.contentEl.querySelector('.wn-workbench-filter-input') as unknown as MockElement;
+			input.value = 'red blue';
+			input.dispatchEvent('input', {});
+			await new Promise(r => setTimeout(r, 10));
+
+			const effectiveBefore = (view as unknown as { getEffectiveTokens: (m: string) => string[] }).getEffectiveTokens('default');
+			expect(effectiveBefore).toEqual(['red blue']);
+
+			// 2. Press Enter: commits 'red blue' as a single tag
+			input.dispatchEvent('keydown', { key: 'Enter', preventDefault: vi.fn(), isComposing: false });
+			await new Promise(r => setTimeout(r, 10));
+
+			const effectiveAfter = (view as unknown as { getEffectiveTokens: (m: string) => string[] }).getEffectiveTokens('default');
+			expect(effectiveAfter).toEqual(['red blue']);
+
+			// 3. Add second tag 'note': both tags combined with AND
+			input = view.contentEl.querySelector('.wn-workbench-filter-input') as unknown as MockElement;
+			input.value = 'note';
+			input.dispatchEvent('keydown', { key: 'Enter', preventDefault: vi.fn(), isComposing: false });
+			await new Promise(r => setTimeout(r, 10));
+
+			const effectiveCombined = (view as unknown as { getEffectiveTokens: (m: string) => string[] }).getEffectiveTokens('default');
+			expect(effectiveCombined).toEqual(['red blue', 'note']);
+		});
+
+		it('deletes tag on tag remove button click, updating filter and refreshing input', async () => {
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			await view.onOpen();
+			view.currentBookPath = 'NovelA';
+			await (view as unknown as { renderBoard: () => Promise<void> }).renderBoard();
+
+			let input = view.contentEl.querySelector('.wn-workbench-filter-input') as unknown as MockElement;
+			input.value = 'tag1';
+			input.dispatchEvent('keydown', { key: 'Enter', preventDefault: vi.fn(), isComposing: false });
+			await new Promise(r => setTimeout(r, 10));
+
+			input = view.contentEl.querySelector('.wn-workbench-filter-input') as unknown as MockElement;
+			input.value = 'tag2';
+			input.dispatchEvent('keydown', { key: 'Enter', preventDefault: vi.fn(), isComposing: false });
+			await new Promise(r => setTimeout(r, 10));
+
+			expect(view.contentEl.querySelectorAll('.wn-workbench-filter-tag')).toHaveLength(2);
+
+			// Remove first tag
+			const removeBtns = view.contentEl.querySelectorAll('.wn-workbench-filter-tag-remove');
+			expect(removeBtns).toHaveLength(2);
+			(removeBtns[0] as HTMLElement).click();
+			await new Promise(r => setTimeout(r, 10));
+
+			const remainingTags = view.contentEl.querySelectorAll('.wn-workbench-filter-tag');
+			expect(remainingTags).toHaveLength(1);
+			expect(remainingTags[0].querySelector('.wn-workbench-filter-tag-text')?.textContent).toContain('tag2');
+
+			// Accessible label check: localized Remove tag2
+			const remainingRemoveBtn = remainingTags[0].querySelector('.wn-workbench-filter-tag-remove');
+			expect(remainingRemoveBtn?.getAttribute('aria-label')).toBe('移除 tag2');
+		});
+
+		it('handles Escape: first clears draft, second clears tags', async () => {
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			await view.onOpen();
+			view.currentBookPath = 'NovelA';
+			await (view as unknown as { renderBoard: () => Promise<void> }).renderBoard();
+
+			// Add a tag first
+			let input = view.contentEl.querySelector('.wn-workbench-filter-input') as unknown as MockElement;
+			input.value = 'tag1';
+			input.dispatchEvent('keydown', { key: 'Enter', preventDefault: vi.fn(), isComposing: false });
+			await new Promise(r => setTimeout(r, 10));
+			expect(view.contentEl.querySelectorAll('.wn-workbench-filter-tag')).toHaveLength(1);
+
+			// Type into draft
+			input = view.contentEl.querySelector('.wn-workbench-filter-input') as unknown as MockElement;
+			input.value = 'draftText';
+			input.dispatchEvent('input', {});
+
+			// 1st Escape: clears draft, retains tags
+			input.dispatchEvent('keydown', { key: 'Escape', preventDefault: vi.fn() });
+			await new Promise(r => setTimeout(r, 10));
+			input = view.contentEl.querySelector('.wn-workbench-filter-input') as unknown as MockElement;
+			expect(input.value).toBe('');
+			expect(view.contentEl.querySelectorAll('.wn-workbench-filter-tag')).toHaveLength(1);
+
+			// 2nd Escape with empty draft: clears tags
+			input.dispatchEvent('keydown', { key: 'Escape', preventDefault: vi.fn() });
+			await new Promise(r => setTimeout(r, 10));
+			expect(view.contentEl.querySelectorAll('.wn-workbench-filter-tag')).toHaveLength(0);
+		});
+
+		it('clears active tags and draft when clear button is clicked or clearSearchInput is called', async () => {
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			await view.onOpen();
+			view.currentBookPath = 'NovelA';
+			await (view as unknown as { renderBoard: () => Promise<void> }).renderBoard();
+
+			let input = view.contentEl.querySelector('.wn-workbench-filter-input') as unknown as MockElement;
+			input.value = 'tag1';
+			input.dispatchEvent('keydown', { key: 'Enter', preventDefault: vi.fn() });
+			await new Promise(r => setTimeout(r, 10));
+			expect(view.contentEl.querySelectorAll('.wn-workbench-filter-tag')).toHaveLength(1);
+
+			// Clear button clears tags and draft
+			const clearBtn = view.contentEl.querySelector('.wn-workbench-filter-clear') as unknown as MockElement;
+			clearBtn.click();
+			await new Promise(r => setTimeout(r, 10));
+			expect(view.contentEl.querySelectorAll('.wn-workbench-filter-tag')).toHaveLength(0);
+
+			// Add tag2 and draft2, then call clearSearchInput directly
+			input = view.contentEl.querySelector('.wn-workbench-filter-input') as unknown as MockElement;
+			input.value = 'tag2';
+			input.dispatchEvent('keydown', { key: 'Enter', preventDefault: vi.fn() });
+			await new Promise(r => setTimeout(r, 10));
+			input = view.contentEl.querySelector('.wn-workbench-filter-input') as unknown as MockElement;
+			input.value = 'draft2';
+			input.dispatchEvent('input', {});
+			expect(view.contentEl.querySelectorAll('.wn-workbench-filter-tag')).toHaveLength(1);
+
+			view.clearSearchInput();
+			await new Promise(r => setTimeout(r, 10));
+			expect(view.contentEl.querySelectorAll('.wn-workbench-filter-tag')).toHaveLength(0);
+			input = view.contentEl.querySelector('.wn-workbench-filter-input') as unknown as MockElement;
+			expect(input.value).toBe('');
+		});
+
+		it('ensures per-mode independence for search tags and drafts', async () => {
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			await view.onOpen();
+			view.currentBookPath = 'NovelA';
+
+			// 1. Chapter mode
+			(view as unknown as { sortMode: string }).sortMode = 'default';
+			await (view as unknown as { renderBoard: () => Promise<void> }).renderBoard();
+			let input = view.contentEl.querySelector('.wn-workbench-filter-input') as unknown as MockElement;
+			input.value = 'chapTag';
+			input.dispatchEvent('keydown', { key: 'Enter', preventDefault: vi.fn(), isComposing: false });
+			await new Promise(r => setTimeout(r, 10));
+
+			const chapTokens = (view as unknown as { getEffectiveTokens: (m: string) => string[] }).getEffectiveTokens('default');
+			expect(chapTokens).toEqual(['chapTag']);
+
+			// 2. Journey mode is independent
+			(view as unknown as { sortMode: string }).sortMode = 'journey';
+			await (view as unknown as { renderBoard: () => Promise<void> }).renderBoard();
+			const journeyTokensInitial = (view as unknown as { getEffectiveTokens: (m: string) => string[] }).getEffectiveTokens('journey');
+			expect(journeyTokensInitial).toEqual([]);
+
+			input = view.contentEl.querySelector('.wn-workbench-filter-input') as unknown as MockElement;
+			input.value = 'journeyTag';
+			input.dispatchEvent('keydown', { key: 'Enter', preventDefault: vi.fn(), isComposing: false });
+			await new Promise(r => setTimeout(r, 10));
+
+			// 3. Chapter tokens remained untouched
+			const chapTokensAfter = (view as unknown as { getEffectiveTokens: (m: string) => string[] }).getEffectiveTokens('default');
+			expect(chapTokensAfter).toEqual(['chapTag']);
+			const journeyTokensAfter = (view as unknown as { getEffectiveTokens: (m: string) => string[] }).getEffectiveTokens('journey');
+			expect(journeyTokensAfter).toEqual(['journeyTag']);
+		});
+
+		it('normalizes journey tags and query for journey matched count', async () => {
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			await view.onOpen();
+			view.currentBookPath = 'NovelA';
+			(view as unknown as { sortMode: string }).sortMode = 'journey';
+
+			const mockEvents = [
+				{
+					timestamp: '2026-01-01T10:00:00.000Z',
+					type: 'chapter.created',
+					path: 'NovelA/01 序章.md',
+					chapterTitle: '01 序章'
+				}
+			];
+			plugin.writingJourneyService = {
+				getJourneyLog: vi.fn().mockResolvedValue({
+					status: 'valid',
+					log: { events: mockEvents }
+				})
+			} as never;
+
+			// Tag with uppercase / Unicode
+			(view as unknown as { journeyFilterTags: string[] }).journeyFilterTags = ['ＮＯＶＥＬＡ', '01 序章'];
+			await (view as unknown as { renderBoard: () => Promise<void> }).renderBoard();
+
+			const countEl = view.contentEl.querySelector('.wn-workbench-filter-count');
+			expect(countEl?.textContent).toBe('1 / 1');
+		});
+
+		it('does not commit tag during IME composition, immediate Enter within guard window, or keyCode 229', async () => {
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			await view.onOpen();
+			view.currentBookPath = 'NovelA';
+			await (view as unknown as { renderBoard: () => Promise<void> }).renderBoard();
+
+			let input = view.contentEl.querySelector('.wn-workbench-filter-input') as unknown as MockElement;
+
+			// 1. isComposing = true during compositionstart
+			input.value = 'zhong';
+			input.dispatchEvent('compositionstart', {});
+			input.dispatchEvent('keydown', { key: 'Enter', isComposing: true, preventDefault: vi.fn() });
+			await new Promise(r => setTimeout(r, 10));
+			expect(view.contentEl.querySelectorAll('.wn-workbench-filter-tag')).toHaveLength(0);
+
+			// 2. compositionend with immediate Enter (< 50ms guard window)
+			input.dispatchEvent('compositionend', {});
+			input.dispatchEvent('keydown', { key: 'Enter', isComposing: false, preventDefault: vi.fn() });
+			await new Promise(r => setTimeout(r, 10));
+			expect(view.contentEl.querySelectorAll('.wn-workbench-filter-tag')).toHaveLength(0);
+
+			// 3. After guard window elapsed (60ms), keyCode === 229 still ignored
+			await new Promise(r => setTimeout(r, 60));
+			input.dispatchEvent('keydown', { key: 'Enter', keyCode: 229, isComposing: false, preventDefault: vi.fn() });
+			await new Promise(r => setTimeout(r, 10));
+			expect(view.contentEl.querySelectorAll('.wn-workbench-filter-tag')).toHaveLength(0);
+
+			// 4. Normal Enter after guard window commits tag
+			input.dispatchEvent('keydown', { key: 'Enter', keyCode: 13, isComposing: false, preventDefault: vi.fn() });
+			await new Promise(r => setTimeout(r, 10));
+			expect(view.contentEl.querySelectorAll('.wn-workbench-filter-tag')).toHaveLength(1);
+		});
+
+		it('renders clickable history keywords and clear history button', async () => {
+			plugin.settings.workbenchSearchHistory = ['keyword1', 'keyword2'];
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			await view.onOpen();
+			view.currentBookPath = 'NovelA';
+			await (view as unknown as { renderBoard: () => Promise<void> }).renderBoard();
+
+			const historyItems = view.contentEl.querySelectorAll('.wn-workbench-filter-history-item');
+			expect(historyItems).toHaveLength(2);
+			expect(historyItems[0].textContent).toBe('keyword1');
+
+			// Clicking history item adds tag
+			(historyItems[0] as HTMLElement).click();
+			await new Promise(r => setTimeout(r, 10));
+			const tags = view.contentEl.querySelectorAll('.wn-workbench-filter-tag');
+			expect(tags).toHaveLength(1);
+			expect(tags[0].querySelector('.wn-workbench-filter-tag-text')?.textContent).toContain('keyword1');
+
+			// Clear history button
+			const clearHistoryBtn = view.contentEl.querySelector('.wn-workbench-filter-history-clear') as unknown as MockElement;
+			expect(clearHistoryBtn).not.toBeNull();
+			clearHistoryBtn.click();
+			await new Promise(r => setTimeout(r, 10));
+			expect(plugin.settings.workbenchSearchHistory).toEqual([]);
+		});
+
+		it('handles two deferred overlapping saves and onClose cleans up immediately while awaiting the second', async () => {
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			await view.onOpen();
+
+			let resolveSave1!: () => void;
+			let resolveSave2!: () => void;
+			const save1 = new Promise<void>(resolve => { resolveSave1 = resolve; });
+			const save2 = new Promise<void>(resolve => { resolveSave2 = resolve; });
+
+			let callCount = 0;
+			(plugin.saveSettings as ReturnType<typeof vi.fn>).mockImplementation(() => {
+				callCount++;
+				return callCount === 1 ? save1 : save2;
+			});
+
+			// Trigger save 1
+			const p1 = (view as unknown as { saveSearchHistory: () => Promise<void> }).saveSearchHistory();
+			// Trigger save 2 (deferred overlapping)
+			const p2 = (view as unknown as { saveSearchHistory: () => Promise<void> }).saveSearchHistory();
+
+			// Finish save 1
+			resolveSave1();
+			await p1;
+
+			// Start close while save 2 is still pending
+			let closed = false;
+			const closePromise = view.onClose().then(() => { closed = true; });
+
+			// Verify onClose marked isClosed and cleaned up DOM/timers immediately, BEFORE slow save 2 finishes
+			expect((view as unknown as { isClosed: boolean }).isClosed).toBe(true);
+			expect(view.contentEl.children).toHaveLength(0); // contentEl.empty() executed
+			expect(closed).toBe(false); // but onClose promise is awaiting save 2
+
+			// Now resolve save 2
+			resolveSave2();
+			await p2;
+			await closePromise;
+			expect(closed).toBe(true);
+		});
+
+		it('keeps the top-right New Chapter action in timeline waterfall mode', async () => {
+			const view = new WorkbenchView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			view.currentBookPath = 'NovelA';
+			(view as unknown as { container: unknown }).container = view.contentEl;
+			(view as unknown as { sortMode: string }).sortMode = 'timeline';
+			await (view as unknown as { renderBoard: () => Promise<void> }).renderBoard();
+
+			expect(view.contentEl.querySelector('.wn-corkboard-new-chapter-btn')?.textContent).toBe('corkboard.new-chapter');
+			expect(view.contentEl.querySelector('.wn-corkboard-new-timeline-event-btn')).toBeNull();
+
+			(view as unknown as { isTimelineTrajectoryMode: boolean }).isTimelineTrajectoryMode = true;
+			await (view as unknown as { renderBoard: () => Promise<void> }).renderBoard();
+			expect(view.contentEl.querySelector('.wn-corkboard-new-chapter-btn')).toBeNull();
 		});
 	});
 });

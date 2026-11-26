@@ -1,10 +1,14 @@
 import { Logger } from '../utils/Logger';
-import type { App} from 'obsidian';
+import { MarkdownView, type TFile, type App } from 'obsidian';
 import { t } from '../i18n';
-import { MarkdownView } from 'obsidian';
 import type { WebNovelAssistantPlugin } from '../types/plugin';
 import { isMobile, parseGoal } from '../utils';
 import { REGEX_PATTERNS } from '../constants';
+
+export interface EditorChangeOrigin {
+	editor?: unknown;
+	info?: unknown;
+}
 
 /**
  * 编辑器追踪服务
@@ -12,19 +16,48 @@ import { REGEX_PATTERNS } from '../constants';
  */
 export class EditorTracker {
 	private fileChangeGeneration: number = 0;
+	private pendingFileRead: { file: TFile } | null = null;
 
 	constructor(
 		private app: App,
 		private plugin: WebNovelAssistantPlugin
 	) {}
 
+	private isMobileImmersiveActive(): boolean {
+		const imm = this.plugin.immersiveModeManager;
+		return imm?.isMobileDataIsolationActive() ?? false;
+	}
+
+	private resolveTrackedView(): MarkdownView | null {
+		if (this.isMobileImmersiveActive()) {
+			const imm = this.plugin.immersiveModeManager;
+			return imm?.getDataScopedMainView() ?? null;
+		}
+		return this.app.workspace.getActiveViewOfType(MarkdownView);
+	}
+
 	/**
 	 * 处理编辑器内容变化
 	 * 更新字数统计和每日历史
 	 */
-	handleEditorChange(): void {
+	handleEditorChange(origin?: EditorChangeOrigin): void {
+		if (this.isMobileImmersiveActive()) {
+			const imm = this.plugin.immersiveModeManager;
+			if (origin !== undefined) {
+				if (!imm?.isMainEditorOrigin?.(origin.info, origin.editor)) {
+					return;
+				}
+			} else {
+				const mainView = imm?.getDataScopedMainView() ?? null;
+				const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+				if (!mainView || (activeView && activeView !== mainView)) {
+					return;
+				}
+			}
+		}
+
 		this.fileChangeGeneration++;
-		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+		const view = this.resolveTrackedView();
 		if (!view) return;
 
 		// 非工作区文件只更新显示，保留已有的增量追踪边界。
@@ -63,29 +96,62 @@ export class EditorTracker {
 		this.displayWordCount(view, content, currentCount);
 		this.plugin.refreshStatusViews();
 		this.plugin.mobileFloatingStats?.update();
+		this.plugin.immersiveModeManager?.refreshMobileTopBar?.();
+	}
+
+	/**
+	 * 结算尚未入账的真实编辑，并同步切分或恢复后的基线。
+	 */
+	handleStructuralEdit(file: TFile, previousContent: string, content: string): void {
+		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+		const isActive = view?.file === file;
+		const isTracked = this.plugin.lastFilePath === file.path;
+		const isEligible = this.plugin.cacheManager.isEligibleForWordCount(file);
+		const pendingDelta = isTracked && isEligible
+			? this.plugin.calculateAccurateWords(previousContent) - this.plugin.lastFileWords
+			: 0;
+		const count = this.plugin.calculateAccurateWords(content);
+
+		// 仅让此文件的旧读取失效，保留其他文件正在初始化的基线。
+		if (this.pendingFileRead?.file === file) {
+			this.fileChangeGeneration++;
+		}
+		if (isActive || isTracked) {
+			this.plugin.lastFilePath = file.path;
+			this.plugin.lastFileWords = isEligible ? count : 0;
+		}
+		if (this.plugin.cacheManager.isEligibleForTotalWordCount(file)) {
+			this.plugin.cacheManager.updateFileCache(file, count, this.app.vault);
+		}
+		if (pendingDelta !== 0) {
+			this.app.workspace.trigger('webnovel:editor-word-count-updated', file, pendingDelta);
+		}
+		if (isActive) {
+			this.displayWordCount(view, content, count);
+			this.plugin.refreshStatusViews();
+			this.plugin.mobileFloatingStats?.update();
+		}
 	}
 
 	/**
 	 * 处理文件切换
 	 * 重置字数统计
 	 */
-	async handleFileChange(): Promise<void> {
+	async handleFileChange(showWhileLoading = false): Promise<void> {
 		const reqGen = ++this.fileChangeGeneration;
-		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+		const view = this.resolveTrackedView();
 
 		// 严格模式：必须符合字数统计条件
 		if (view?.file && !this.plugin.cacheManager.isEligibleForWordCount(view.file)) {
 			this.plugin.lastFileWords = 0;
 			this.plugin.lastFilePath = view.file.path;
-			this.updateWordCount();
-			this.plugin.refreshStatusViews();
+			this.refreshFileChangeViews();
 			return;
 		}
 
 		if (!view?.file) {
 			// 侧面板或 Modal 获得焦点时没有活动 Markdown Leaf，维持现有追踪基线并通知状态视图刷新。
-			this.updateWordCount();
-			this.plugin.refreshStatusViews();
+			this.refreshFileChangeViews();
 			return;
 		}
 
@@ -101,9 +167,12 @@ export class EditorTracker {
 		if (existingCache !== null) {
 			currentWords = existingCache;
 		} else {
+			if (showWhileLoading) this.updateWordCount();
 			// 先捕获当前作品，避免文件尚未读完就被关闭时丢失选择。
 			this.plugin.refreshStatusViews();
 			// 只有在缓存缺失时才去安全地读取实际文件内容（避免 active-leaf-change 瞬间 view.getViewData 数据陈旧）
+			const pendingRead = { file: targetFile };
+			this.pendingFileRead = pendingRead;
 			try {
 				const content = await this.app.vault.cachedRead(targetFile);
 				if (this.fileChangeGeneration !== reqGen) {
@@ -115,7 +184,7 @@ export class EditorTracker {
 				if (targetMtime !== undefined && targetFile.stat?.mtime !== undefined && targetFile.stat.mtime !== targetMtime) {
 					return;
 				}
-				const currentActiveView = this.app.workspace.getActiveViewOfType(MarkdownView);
+				const currentActiveView = this.resolveTrackedView();
 				if (currentActiveView && currentActiveView.file && currentActiveView.file.path !== targetPath) {
 					return;
 				}
@@ -130,6 +199,10 @@ export class EditorTracker {
 			} catch (e) {
 				Logger.error('[EditorTracker] failed to read file on change', e);
 				return;
+			} finally {
+				if (this.pendingFileRead === pendingRead) {
+					this.pendingFileRead = null;
+				}
 			}
 		}
 
@@ -143,7 +216,7 @@ export class EditorTracker {
 			return;
 		}
 
-		const currentActiveView = this.app.workspace.getActiveViewOfType(MarkdownView);
+		const currentActiveView = this.resolveTrackedView();
 		if (currentActiveView && currentActiveView.file && currentActiveView.file.path !== targetPath) {
 			return;
 		}
@@ -151,15 +224,22 @@ export class EditorTracker {
 		this.plugin.lastFileWords = currentWords;
 		this.plugin.lastFilePath = targetPath;
 
+		this.refreshFileChangeViews();
+	}
+
+	private refreshFileChangeViews(): void {
 		this.updateWordCount();
 		this.plugin.refreshStatusViews();
+		const imm = this.plugin.immersiveModeManager;
+		if (imm?.isMobileDataIsolationActive()) imm.refreshMobileTopBar();
+		else this.plugin.mobileFloatingStats?.update();
 	}
 
 	/**
 	 * 更新状态栏字数显示
 	 */
 	updateWordCount(): void {
-		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+		const view = this.resolveTrackedView();
 		if (!view) {
 			this.plugin.statusBarItemEl.setText('');
 			return;

@@ -1,6 +1,7 @@
+import { showPluginNotice } from '../services/PluginNoticeService';
 import type { App, WorkspaceLeaf, TFile } from 'obsidian';
-import { Notice, setIcon } from 'obsidian';
-import { filterTimelineEntries, parseTimelineChapterList, type TimelineEntry, type TimelineItem, type TimelineManager } from '../services/TimelineManager';
+import { setIcon } from 'obsidian';
+import { filterTimelineEntries, getTimelineEntryLocateCandidates, getTimelineNodeDisplayTime, parseTimelineChapterList, type TimelineEntry, type TimelineItem, type TimelineManager } from '../services/TimelineManager';
 import { CreativeView } from './CreativeView';
 import { rafThrottle } from '../utils/dom';
 import { t } from '../i18n';
@@ -33,7 +34,7 @@ export type TimelineViewManager = Pick<
 >;
 
 export type TimelineViewSettings = TimelineFormSettings &
-	Pick<AccurateCountSettings, 'workspaceFolders' | 'loreFolderName' | 'foreshadowing' | 'novelInfo' | 'enableMobileLorePopover' | 'lorePopoverCollapse'>;
+	Pick<AccurateCountSettings, 'workspaceFolders' | 'loreFolderName' | 'foreshadowing' | 'novelInfo' | 'enableLorePopover' | 'enableMobileLorePopover' | 'lorePopoverCollapse'>;
 
 export type TimelineViewHomepageManager = Pick<HomepageManager, 'getNovelFolders'> & {
 	getHomepageFilePath(): string;
@@ -224,7 +225,7 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 			const fileName = this.plugin.settings.timeline?.fileName || getDefaultFileName('timelineFileName');
 			empty.createEl('p', { text: t('common.no-files-hint', { type: t('common.default-timeline-filename') }) });
 			empty.createEl('p', { text: `（${fileName}.md）`, cls: 'wn-timeline-view-hint' });
-			const createBtn = empty.createEl('button', { text: t('common.create-timeline-file'), cls: 'mod-cta timeline-create-btn' });
+			const createBtn = empty.createEl('button', { text: t('common.create-timeline-file'), cls: 'mod-cta wn-timeline-create-btn' });
 			createBtn.onclick = () => {
 				const actionFolder = folder;
 				void (async () => {
@@ -433,13 +434,16 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 		}
 
 		// 时间点（标题 - 点击直接跳转到时间线文件对应条目）
-		const timeEl = content.createDiv({ cls: 'wn-timeline-time', text: entry.time });
+		const timeEl = content.createDiv({
+			cls: entry.timePending ? 'wn-timeline-time is-time-pending' : 'wn-timeline-time',
+			text: getTimelineNodeDisplayTime(entry)
+		});
 		timeEl.title = t('common.jump-to-entry');
 		timeEl.onclick = async (e) => {
 			e.stopPropagation();
 			const timelineFile = this.manager.getTimelineFile(folder);
 			if (!timelineFile) {
-				new Notice(t('common.file-not-found', { name: this.getWatchFileName() }));
+				showPluginNotice(t('common.file-not-found', { name: this.getWatchFileName() }));
 				return;
 			}
 			const fileContent = await this.app.vault.cachedRead(timelineFile);
@@ -449,7 +453,7 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 			await smartLocateAndHighlight(
 				this.app,
 				timelineFile,
-				[`## ${entry.time}`, `# ${entry.time}`, entry.time],
+				getTimelineEntryLocateCandidates(entry),
 				{ sourceLeaf: this.leaf, splitIfNew: true, fallbackLine, matchStartGlobal }
 			);
 		};
@@ -504,7 +508,7 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 									const searchText = it.origin || it.description || '';
 									await this.openFileWithSmartLocate(file, searchText);
 								}
-								else new Notice(t('common.file-not-found', { name: ChapterSorter.extractWikilinkDisplay(chapterName) }));
+								else showPluginNotice(t('common.file-not-found', { name: ChapterSorter.extractWikilinkDisplay(chapterName) }));
 							} catch (e) { console.error(e); }
 						})();
 					};
@@ -534,7 +538,7 @@ export class TimelineView extends CreativeView<TimelineViewPlugin> {
 			void this.refresh();
 		};
 
-		const deleteBtn = actions.createEl('button', { text: t('common.delete'), cls: 'wn-timeline-action-btn timeline-delete-btn' });
+		const deleteBtn = actions.createEl('button', { text: t('common.delete'), cls: 'wn-timeline-action-btn wn-timeline-delete-btn' });
 		deleteBtn.onclick = () => {
 			const actionFolder = folder;
 			void (async () => {

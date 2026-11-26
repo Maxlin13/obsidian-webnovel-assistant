@@ -1,6 +1,8 @@
+import { showPluginNotice } from '../../services/PluginNoticeService';
 import type { App } from 'obsidian';
-import { Notice, Setting } from 'obsidian';
+import { Setting } from 'obsidian';
 import {
+	createTimelineEntityId,
 	timelineNodeKey,
 	parseTimelineChapterList,
 	serializeTimelineChapterList,
@@ -31,7 +33,7 @@ export interface TimelineFormOptions {
 	typeOptions: string[];
 	existingNodes?: Array<string | TimelineNodeOption>;
 	onCancel: () => void;
-	onSubmit: (entry: TimelineEntry) => void;
+	onSubmit: (entry: TimelineEntry) => void | Promise<void>;
 	submitText?: string;
 	title?: string;
 }
@@ -47,7 +49,7 @@ export class TimelineFormComponent {
 
 	render(): HTMLElement {
 		const { container, app, context, folderPath, initialEntry, typeOptions, existingNodes, onCancel, onSubmit, submitText, title } = this.options;
-		const form = container.createDiv({ cls: 'wn-timeline-edit-form timeline-add-form' });
+		const form = container.createDiv({ cls: 'wn-timeline-edit-form wn-timeline-add-form' });
 
 		if (title) {
 			new Setting(form).setName(title).setHeading();
@@ -88,7 +90,33 @@ export class TimelineFormComponent {
 		form.createEl('label', { text: t('modal.time-point'), cls: 'wn-timeline-form-label' });
 		const timeInput = form.createEl('input', { type: 'text', cls: 'wn-timeline-form-input' });
 		timeInput.placeholder = t('modal.time-point-desc');
-		if (initialEntry?.time) timeInput.value = initialEntry.time;
+		if (initialEntry?.time && !initialEntry?.timePending) timeInput.value = initialEntry.time;
+
+		const timePendingRow = form.createDiv({ cls: 'wn-timeline-time-pending-row' });
+		const timePendingLabel = timePendingRow.createEl('label', { cls: 'wn-timeline-time-pending-label' });
+		const timePendingCheckbox = timePendingLabel.createEl('input', {
+			type: 'checkbox',
+			cls: 'wn-timeline-time-pending-checkbox'
+		});
+		timePendingCheckbox.checked = Boolean(initialEntry?.timePending);
+		timePendingLabel.createSpan({ text: t('timeline.time-pending') });
+
+		const syncTimePendingInput = (focusOnEnable = false) => {
+			const isPending = Boolean(timePendingCheckbox.checked);
+			timeInput.disabled = isPending;
+			if (isPending) {
+				timeInput.addClass('is-disabled');
+			} else {
+				timeInput.removeClass('is-disabled');
+			}
+			if (isPending && nodeSelect) {
+				nodeSelect.value = '';
+			} else if (!isPending && focusOnEnable) {
+				timeInput.focus();
+			}
+		};
+		syncTimePendingInput(false);
+		timePendingCheckbox.addEventListener('change', () => syncTimePendingInput(true));
 
 		if (nodeSelect) {
 			timeInput.addEventListener('input', () => {
@@ -155,8 +183,7 @@ export class TimelineFormComponent {
 		form.createDiv({ cls: 'wn-timeline-form-hint', text: t('modal.event-list-hint') || '' });
 
 		// 事件列表容器
-		const eventsContainer = form.createDiv();
-		eventsContainer.setCssProps({ marginBottom: '12px' });
+		const eventsContainer = form.createDiv({ cls: 'wn-timeline-event-list' });
 
 		const blockItemMap = new WeakMap<HTMLElement, TimelineItem>();
 
@@ -174,8 +201,7 @@ export class TimelineFormComponent {
 			
 			// 关联章节
 			eventBlock.createEl('label', { text: t('modal.related-chapters-optional') || t('modal.related-chapters'), cls: 'wn-timeline-form-label' });
-			const chapterListContainer = eventBlock.createDiv();
-			chapterListContainer.setCssProps({ marginBottom: '8px' });
+			const chapterListContainer = eventBlock.createDiv({ cls: 'wn-timeline-chapter-list' });
 			
 			const existingChapters = item.chapter ? parseTimelineChapterList(item.chapter) : [];
 			
@@ -183,7 +209,6 @@ export class TimelineFormComponent {
 				const row = chapterListContainer.createDiv();
 				row.addClass('webnovel-tl-chapter-row-sm');
 				const select = row.createEl('select', { cls: 'wn-timeline-form-input' });
-				select.setCssProps({ flex: '1' });
 				select.createEl('option', { value: '', text: t('modal.select-chapter') });
 				const initialFile = initialValue
 					? ChapterSorter.resolveChapterFile(app, context, folderPath, initialValue, { eligibleChapters: targetFiles })
@@ -247,7 +272,6 @@ export class TimelineFormComponent {
 		// 关联设定（节点级别：单个多选选择器）
 		form.createEl('label', { text: t('modal.related-lore-optional'), cls: 'wn-timeline-form-label' });
 		const loreListContainer = form.createDiv({ cls: 'wn-timeline-lore-list' });
-		loreListContainer.setCssProps({ marginBottom: '12px' });
 
 		const existingLores = initialEntry?.lores || [];
 
@@ -255,7 +279,6 @@ export class TimelineFormComponent {
 			const row = loreListContainer.createDiv();
 			row.addClass('webnovel-tl-chapter-row-sm');
 			const select = row.createEl('select', { cls: 'wn-timeline-form-input wn-timeline-lore-select' });
-			select.setCssProps({ flex: '1' });
 			select.createEl('option', { value: '', text: t('modal.select-lore') });
 
 			if (initialValue && !canonicalLoreNames.includes(initialValue)) {
@@ -297,7 +320,13 @@ export class TimelineFormComponent {
 			loreListContainer.insertBefore(row, addLoreBtn);
 		};
 		applySelectedNode = (selected, updateTime) => {
-			if (updateTime) timeInput.value = selected?.time || '';
+			if (updateTime) {
+				if (selected?.time) {
+					timePendingCheckbox.checked = false;
+					syncTimePendingInput(false);
+				}
+				timeInput.value = selected?.time || '';
+			}
 			typeSelect.value = selected?.type || '';
 			customTypeInput.hidden = true;
 			loreListContainer.empty();
@@ -307,18 +336,22 @@ export class TimelineFormComponent {
 		};
 
 		// 按钮
+		let isSaving = false;
 		const btnRow = form.createDiv({ cls: 'wn-timeline-form-btns' });
 		const cancelBtn = btnRow.createEl('button', { text: t('common.cancel'), cls: 'wn-timeline-action-btn' });
 		cancelBtn.onclick = () => {
+			if (isSaving) return;
 			form.remove();
 			onCancel();
 		};
 
 		const saveBtn = btnRow.createEl('button', { text: submitText || t('common.add'), cls: 'wn-timeline-action-btn mod-cta' });
 		saveBtn.onclick = () => {
-			const time = timeInput.value.trim();
-			if (!time) {
-				new Notice(t('modal.please-fill-time-point'));
+			if (isSaving) return;
+			const isTimePending = Boolean(timePendingCheckbox.checked);
+			const time = isTimePending ? '' : timeInput.value.trim();
+			if (!isTimePending && !time) {
+				showPluginNotice(t('modal.please-fill-time-point'));
 				timeInput.focus();
 				return;
 			}
@@ -353,11 +386,11 @@ export class TimelineFormComponent {
 					});
 				}
 			});
-			
+
 			if (items.length === 0) {
 				items.push({ description: '', chapter: '' });
 			}
-			
+
 			const lores: string[] = [];
 			const loreSelects = loreListContainer.querySelectorAll<HTMLSelectElement>('.wn-timeline-lore-select');
 			loreSelects.forEach((select) => {
@@ -371,20 +404,42 @@ export class TimelineFormComponent {
 
 			const entry: TimelineEntry = {
 				time,
+				timePending: isTimePending ? true : undefined,
+				nodeId: isTimePending ? (initialEntry?.nodeId || createTimelineEntityId('nd')) : undefined,
 				type: typeSelect.value === '__custom__' ? customTypeInput.value.trim() : typeSelect.value,
 				description: items.map(it => it.description).filter(Boolean).join('\n'),
 				chapter: aggregateTimelineChapterLists(items.map(it => it.chapter)),
 				rawBlock: initialEntry?.rawBlock || '',
-				origin: items.find(it => it.origin)?.origin || initialEntry?.origin,
-				important: items.some(it => it.important) || initialEntry?.important,
+				origin: items.find(it => it.origin)?.origin || (items.length > 0 ? initialEntry?.origin : undefined),
+				important: items.some(it => it.important) || (items.length > 0 ? initialEntry?.important : undefined),
 				lores: uniqueLores.length > 0 ? uniqueLores : undefined,
 				items: items
 			};
 			
-			onSubmit(entry);
+			void (async () => {
+				try {
+					isSaving = true;
+					saveBtn.disabled = true;
+					cancelBtn.disabled = true;
+					await onSubmit(entry);
+				} catch (err) {
+					const msg = err instanceof Error ? err.message : String(err);
+					if (!msg.includes(t('timeline.conflict-notice')) && !msg.includes(t('common.no-files-hint', { type: t('setting.timeline') }))) {
+						showPluginNotice(t('modal.save-failed', { error: msg }));
+					}
+				} finally {
+					isSaving = false;
+					saveBtn.disabled = false;
+					cancelBtn.disabled = false;
+				}
+			})();
 		};
 
-		window.setTimeout(() => timeInput.focus(), 50);
+		window.setTimeout(() => {
+			if (!timePendingCheckbox.checked) {
+				timeInput.focus();
+			}
+		}, 50);
 		return form;
 	}
 }

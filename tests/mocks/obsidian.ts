@@ -3,6 +3,8 @@
  * 仅提供测试所需的类型桩，避免测试依赖完整的 Obsidian 运行环境
  */
 
+import { vi } from 'vitest';
+
 const mockWindow = {
 	setTimeout: (handler: () => void, timeout?: number) => globalThis.setTimeout(handler, timeout),
 	clearTimeout: (id: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(id),
@@ -65,7 +67,27 @@ export class Platform {
 	static isMobile = false;
 }
 
-export class Component {}
+export class Component {
+	registerEvent(eventRef: unknown): unknown {
+		return eventRef;
+	}
+}
+
+export class MarkdownRenderChild extends Component {
+	containerEl: HTMLElement;
+	constructor(containerEl: HTMLElement) {
+		super();
+		this.containerEl = containerEl;
+	}
+	load(): void {
+		this.onload();
+	}
+	onload(): void {}
+	unload(): void {
+		this.onunload();
+	}
+	onunload(): void {}
+}
 
 export const mockNoticeMessages: string[] = [];
 
@@ -175,8 +197,44 @@ export class Modal {
 	}
 }
 
+type SettingElementStub = {
+	addClass: (...tokens: string[]) => SettingElementStub;
+	removeClass: (...tokens: string[]) => SettingElementStub;
+	querySelector: (selector: string) => unknown;
+	createDiv: (options?: unknown) => SettingElementStub;
+};
+
+type SettingContainer =
+	| HTMLElement
+	| { createDiv?: (options?: { cls?: string }) => SettingElementStub }
+	| null
+	| undefined;
+
+function createSettingElementStub(): SettingElementStub {
+	const stub: SettingElementStub = {
+		addClass: () => stub,
+		removeClass: () => stub,
+		querySelector: () => null,
+		createDiv: () => createSettingElementStub()
+	};
+	return stub;
+}
+
 export class Setting {
-	constructor(containerEl: any) {}
+	settingEl: HTMLElement | SettingElementStub;
+	infoEl: HTMLElement | SettingElementStub;
+	nameEl: HTMLElement | SettingElementStub;
+	constructor(containerEl?: SettingContainer) {
+		if (containerEl && typeof containerEl === 'object' && 'createDiv' in containerEl && typeof containerEl.createDiv === 'function') {
+			this.settingEl = containerEl.createDiv({ cls: 'setting-item' });
+			this.infoEl = this.settingEl.createDiv({ cls: 'setting-item-info' });
+			this.nameEl = this.infoEl.createDiv({ cls: 'setting-item-name' });
+		} else {
+			this.settingEl = createSettingElementStub();
+			this.infoEl = createSettingElementStub();
+			this.nameEl = createSettingElementStub();
+		}
+	}
 	setHeading() { return this; }
 	setName(name: any) { return this; }
 	setDesc(desc: any) { return this; }
@@ -185,7 +243,16 @@ export class Setting {
 	addExtraButton(cb: any) { return this; }
 }
 
+export interface TooltipOptions {
+	placement?: 'top' | 'bottom' | 'left' | 'right';
+	delay?: number;
+	classes?: string[];
+}
+
 export function setIcon(el: any, iconId: string) {}
+export function setTooltip(el: HTMLElement, tooltip: string, _options?: TooltipOptions): void {
+	el.setAttribute('aria-label', tooltip);
+}
 
 export class MarkdownView {
 	file?: any;
@@ -207,11 +274,12 @@ export class WorkspaceLeaf {
 	}
 }
 
-export class ItemView {
+export class ItemView extends Component {
 	leaf: WorkspaceLeaf;
 	containerEl: unknown;
 	app: unknown;
 	constructor(leaf: WorkspaceLeaf) {
+		super();
 		this.leaf = leaf;
 		this.app = (leaf as unknown as { app?: unknown }).app ?? {};
 		type MockElement = {
@@ -219,6 +287,9 @@ export class ItemView {
 			addClass: () => MockElement;
 			removeClass: () => MockElement;
 			setAttribute: () => void;
+			removeAttribute: () => void;
+			addEventListener: () => void;
+			setCssProps: () => MockElement;
 			style: { setProperty: () => void };
 			setText: () => void;
 			createDiv: () => MockElement;
@@ -233,6 +304,9 @@ export class ItemView {
 				addClass: () => el,
 				removeClass: () => el,
 				setAttribute: () => {},
+				removeAttribute: () => {},
+				addEventListener: () => {},
+				setCssProps: () => el,
 				style: { setProperty: () => {} },
 				setText: () => {},
 				createDiv: () => createMockEl(false),
@@ -281,6 +355,7 @@ export class Menu {
 		return this;
 	}
 	showAtMouseEvent(_evt: unknown) {}
+	showAtPosition(_position: { x: number; y: number }, _doc?: Document) { return this; }
 }
 
 export async function requestUrl(_params: unknown): Promise<{
@@ -292,3 +367,5 @@ export async function requestUrl(_params: unknown): Promise<{
 }> {
 	return { status: 200, headers: {}, arrayBuffer: new ArrayBuffer(0), text: '', json: {} };
 }
+
+export const parseYaml = vi.fn((_text: string): unknown => ({}));

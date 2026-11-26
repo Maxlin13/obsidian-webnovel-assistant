@@ -1,14 +1,23 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { WorkspaceLeaf, TFile, TFolder, MarkdownView, Menu } from './mocks/obsidian';
+import { WorkspaceLeaf, TFile, TFolder, MarkdownView, Menu, Platform } from './mocks/obsidian';
 import { MockElement } from './mocks/MockElement';
 import { WritingStatusView, type WritingStatusViewPlugin } from '../src/ui/StatusView';
+import { ImmersiveChapterStatusView } from '../src/ui/ImmersiveChapterStatusView';
+import { VIEW_TYPES } from '../src/constants';
+import { t } from '../src/i18n';
 import { ChapterCard, type ChapterCardPlugin } from '../src/ui/components/ChapterCard';
 import type { TaskManager } from '../src/services/TaskManager';
 import { ChapterSorter } from '../src/services/ChapterSorter';
 import { ForeshadowingStatus, type ParsedForeshadowingEntry } from '../src/types/foreshadowing';
 import moment from 'moment';
 import { StatisticsManager } from '../src/services/StatisticsManager';
+import { DailyStatsModal } from '../src/ui/DailyStatsModal';
+import { HistoryStatsModal } from '../src/ui/HistoryModal';
 import type { DailyStat } from '../src/types/settings';
+import { getCurrentBookContext } from '../src/utils/path';
+import type { TaskEntry } from '../src/types/task';
+import { CacheManager } from '../src/services/CacheManager';
+import * as LeafUtils from '../src/utils/leaf';
 
 describe('WritingStatusView task lifecycle gating', () => {
 	type TaskLifecycleGate = {
@@ -81,8 +90,10 @@ describe('WritingStatusView task lifecycle gating', () => {
 					dailyPercent: 0,
 					todayWords: 0,
 					goal: 0,
-					percent: 0
+					percent: 0,
+					sessionSpeed: 0
 				})),
+				getSessionSpeed: vi.fn(() => 0),
 				calcStreak: vi.fn(() => 0),
 				calcFocusRate: vi.fn(() => 0),
 				calcActiveHours: vi.fn(() => 0),
@@ -314,6 +325,7 @@ describe('WritingStatusView work retention and context isolation', () => {
 			setCssProps: vi.fn(),
 			setAttribute: vi.fn(),
 			getAttribute: vi.fn(),
+			removeAttribute: vi.fn(),
 			addEventListener: vi.fn(),
 			children
 		};
@@ -350,6 +362,7 @@ describe('WritingStatusView work retention and context isolation', () => {
 		v.focusTimeEl = createTestEl();
 		v.slackTimeEl = createTestEl();
 		v.totalTimeEl = createTestEl();
+		v.sessionSpeedEl = createTestEl();
 		v.weekWordEl = createTestEl();
 		v.monthWordEl = createTestEl();
 		v.yearWordEl = createTestEl();
@@ -439,8 +452,10 @@ describe('WritingStatusView work retention and context isolation', () => {
 					dailyPercent: 75,
 					todayWords: 2000,
 					goal: 2000,
-					percent: 100
+					percent: 100,
+					sessionSpeed: 0
 				})),
+				getSessionSpeed: vi.fn(() => 0),
 				calcStreak: vi.fn(() => 0),
 				calcFocusRate: vi.fn(() => 0),
 				calcActiveHours: vi.fn(() => 0),
@@ -473,6 +488,9 @@ describe('WritingStatusView work retention and context isolation', () => {
 		attachMockElements(view);
 	});
 
+	type VaultListener = (file: import('obsidian').TAbstractFile, oldPath?: string) => void;
+	type MetadataListener = (file: import('obsidian').TFile) => void;
+
 	type TestAppEnvironment = {
 		app: import('obsidian').App;
 		vaultFiles: Map<string, TFile | TFolder>;
@@ -485,9 +503,14 @@ describe('WritingStatusView work retention and context isolation', () => {
 			promise: Promise<string>;
 			resolve: (content: string) => void;
 		};
+		triggerVaultEvent?(event: string, file: import('obsidian').TAbstractFile, oldPath?: string): void;
+		triggerMetadataEvent?(event: string, file: import('obsidian').TFile): void;
 	};
 
-	function createTestEnvironment(initialFiles: Array<TFile | TFolder> = []): TestAppEnvironment {
+	function createTestEnvironment(
+		initialFiles: Array<TFile | TFolder> = [],
+		options?: { disableSynthesizedNovelInfo?: boolean }
+	): TestAppEnvironment {
 		const vaultFiles = new Map<string, TFile | TFolder>();
 		for (const f of initialFiles) {
 			vaultFiles.set(f.path, f);
@@ -495,6 +518,9 @@ describe('WritingStatusView work retention and context isolation', () => {
 				f.parent.children.push(f);
 			}
 		}
+
+		const vaultListeners = new Map<string, Set<VaultListener>>();
+		const metadataListeners = new Map<string, Set<MetadataListener>>();
 
 		let activeFile: TFile | null = null;
 		let activeItemView: { getViewType(): string; file?: TFile | null; currentBookPath?: string } | null = null;
@@ -508,7 +534,7 @@ describe('WritingStatusView work retention and context isolation', () => {
 				getAbstractFileByPath: vi.fn((path: string) => {
 					const f = vaultFiles.get(path);
 					if (f) return f;
-					if (path.endsWith('/作品信息.md')) {
+					if (!options?.disableSynthesizedNovelInfo && path.endsWith('/作品信息.md')) {
 						const parent = path.slice(0, path.lastIndexOf('/'));
 						const parentFile = vaultFiles.get(parent);
 						if (!parent.includes('/') && parentFile instanceof TFolder) {
@@ -523,12 +549,22 @@ describe('WritingStatusView work retention and context isolation', () => {
 						return delayedReadPromise;
 					}
 					return Promise.resolve('');
+				}),
+				on: vi.fn((event: string, fn: VaultListener) => {
+					if (!vaultListeners.has(event)) vaultListeners.set(event, new Set());
+					vaultListeners.get(event)!.add(fn);
+					return { fn };
 				})
 			},
 			metadataCache: {
-				getFileCache: vi.fn((_file: TFile) => ({
-					frontmatter: { status: 'writing' }
-				}))
+				getFileCache: vi.fn((file: TFile) => ({
+					frontmatter: (file as unknown as { frontmatter?: Record<string, unknown> }).frontmatter ?? { status: 'writing' }
+				})),
+				on: vi.fn((event: string, fn: MetadataListener) => {
+					if (!metadataListeners.has(event)) metadataListeners.set(event, new Set());
+					metadataListeners.get(event)!.add(fn);
+					return { fn };
+				})
 			},
 			workspace: {
 				requestSaveLayout: Object.assign(vi.fn(), { run: vi.fn().mockResolvedValue(undefined) }),
@@ -549,6 +585,8 @@ describe('WritingStatusView work retention and context isolation', () => {
 				})
 			}
 		} as unknown as import('obsidian').App;
+
+		(mockPlugin as unknown as { app: unknown }).app = app;
 
 		return {
 			app,
@@ -592,6 +630,12 @@ describe('WritingStatusView work retention and context isolation', () => {
 						if (delayedReadResolve) delayedReadResolve(content);
 					}
 				};
+			},
+			triggerVaultEvent(event: string, file: import('obsidian').TAbstractFile, oldPath?: string) {
+				vaultListeners.get(event)?.forEach(fn => fn(file, oldPath));
+			},
+			triggerMetadataEvent(event: string, file: import('obsidian').TFile) {
+				metadataListeners.get(event)?.forEach(fn => fn(file));
 			}
 		};
 	}
@@ -1370,6 +1414,66 @@ describe('WritingStatusView work retention and context isolation', () => {
 		});
 
 	describe('batch 3b statistics refresh optimizations', () => {
+		it.each([true, false])('exposes the shared focus tracking control and updates its state (mobile=%s)', async mobile => {
+			const wasMobile = Platform.isMobile;
+			Platform.isMobile = mobile;
+			try {
+				const env = createTestEnvironment([]);
+				Object.assign(view, { app: env.app });
+				const container = new MockElement();
+				(view as unknown as { createGoalCard(container: Element): void }).createGoalCard(container as unknown as Element);
+				const badge = container.querySelector('.wn-status-title-badge');
+				expect(badge).not.toBeNull();
+				expect(badge!.getAttribute('role')).toBe('button');
+				expect(badge!.getAttribute('tabindex')).toBe('0');
+				expect(badge!.getAttribute('aria-label')).toBe(t('common.click-to-toggle-status'));
+				expect(badge!.getAttribute('title')).toBeNull();
+				attachMockElements(view);
+				vi.mocked(mockPlugin.startTracking).mockImplementation(() => { mockPlugin.isTracking = true; });
+				vi.mocked(mockPlugin.stopTracking).mockImplementation(() => { mockPlugin.isTracking = false; });
+				badge!.dispatchEvent('click', { stopPropagation: vi.fn() });
+				expect(mockPlugin.startTracking).toHaveBeenCalledOnce();
+				await view.updateData(true);
+				expect(view.statusBadgeEl.innerText).toBe(t('status.recording'));
+				expect(badge!.getAttribute('aria-pressed')).toBe('true');
+				const preventDefault = vi.fn();
+				badge!.dispatchEvent('keydown', { key: ' ', preventDefault, stopPropagation: vi.fn() });
+				expect(mockPlugin.stopTracking).toHaveBeenCalledOnce();
+				expect(preventDefault).toHaveBeenCalledOnce();
+				await view.updateData(true);
+				expect(view.statusBadgeEl.innerText).toBe(t('status.paused'));
+				expect(badge!.getAttribute('aria-pressed')).toBe('false');
+				badge!.dispatchEvent('keydown', { key: 'Enter', preventDefault, stopPropagation: vi.fn() });
+				expect(mockPlugin.startTracking).toHaveBeenCalledTimes(2);
+			} finally { Platform.isMobile = wasMobile; }
+		});
+
+		it('creates and refreshes focus statistics on mobile, including full data refreshes', async () => {
+			const wasMobile = Platform.isMobile;
+			Platform.isMobile = true;
+			try {
+				const env = createTestEnvironment([]);
+				Object.assign(view, { app: env.app });
+				const container = new MockElement();
+				(view as unknown as { createTimeCard(container: Element): void }).createTimeCard(container as unknown as Element);
+				expect(container.children).toHaveLength(1);
+				attachMockElements(view);
+				mockPlugin.focusMs = 60000;
+				mockPlugin.slackMs = 30000;
+				vi.mocked(mockPlugin.statisticsManager.getSessionSpeed).mockReturnValue(900);
+				view.updateTimer();
+				expect(view.focusTimeEl.innerText).toBe('00:01:00');
+				expect(view.slackTimeEl.innerText).toBe('00:00:30');
+				expect(view.totalTimeEl.innerText).toBe('00:01:30');
+				expect(view.sessionSpeedEl.innerText).toBe('900');
+				const timer = vi.spyOn(view, 'updateTimer');
+				await view.updateData(true);
+				expect(timer).toHaveBeenCalled();
+			} finally {
+				Platform.isMobile = wasMobile;
+			}
+		});
+
 		it('refreshes task and metadata changes in the selected work without polling other works', () => {
 			const env = createTestEnvironment([new TFolder('作品A', '作品A')]);
 			const vaultHandlers = new Map<string, (file: TFile, oldPath?: string) => void>();
@@ -1402,12 +1506,16 @@ describe('WritingStatusView work retention and context isolation', () => {
 			mockPlugin.focusMs = 3600000; // 1 hour = 01:00:00
 			mockPlugin.slackMs = 120000;  // 2 minutes = 00:02:00
 
+			vi.mocked(mockPlugin.statisticsManager.getSessionSpeed).mockReturnValue(1234);
+
 			// Call updateTimer
 			view.updateTimer();
 
 			expect(view.focusTimeEl.innerText).toBe('01:00:00');
 			expect(view.slackTimeEl.innerText).toBe('00:02:00');
 			expect(view.totalTimeEl.innerText).toBe('01:02:00');
+			expect(view.sessionSpeedEl.innerText).toBe('1234');
+			expect(mockPlugin.statisticsManager.getCoreStats).not.toHaveBeenCalled();
 
 			// Must not perform task IO or history traversal
 			expect(mockTaskManager.loadEntries).not.toHaveBeenCalled();
@@ -1483,7 +1591,7 @@ describe('WritingStatusView work retention and context isolation', () => {
 			expect(columns).toHaveLength(7);
 			expect(columns.map(col => col.children[1].textContent)).toEqual(['10-12', '10-13', '10-14', '10-15', '10-16', '10-17', '10-18']);
 			expect(columns.map(col => col.children[2].textContent)).toEqual(['-7', '0', '0', '0', '21', '0', '0']);
-			expect(columns[0].children[0].className).toContain('bar-negative');
+			expect(columns[0].children[0].className).toContain('wn-bar-negative');
 			const average = vi.mocked(mockPlugin.statisticsManager.calcDailyAverage);
 			const [summaryHistory, start, end] = average.mock.calls[0];
 			expect(Object.keys(summaryHistory)).toEqual(['2026-10-12', '2026-10-13', '2026-10-14', '2026-10-15', '2026-10-16', '2026-10-17', '2026-10-18']);
@@ -1630,5 +1738,1615 @@ describe('WritingStatusView work retention and context isolation', () => {
 		} finally {
 			addItemSpy.mockRestore();
 		}
+	});
+
+	describe('WritingStatusView live writing chapter word counts without novel markers', () => {
+		const realCacheManager = Object.create(CacheManager.prototype) as CacheManager;
+		Object.assign(realCacheManager, {
+			plugin: mockPlugin,
+			_loreCandidatesCache: null,
+			_dictPathsCache: null,
+			_normalizedWorkspaceFolders: null,
+			_normalizedStrictExceptions: null,
+		});
+
+		function syncRealEligibility(): void {
+			Object.assign(realCacheManager, { plugin: mockPlugin });
+			realCacheManager.resetLoreCache();
+			mockPlugin.cacheManager.isEligibleForWordCount = (file: import('obsidian').TFile) => {
+				return realCacheManager.isEligibleForWordCount(file);
+			};
+		}
+
+		it('1. 严格模式：按命名规则识别有效章节并显示字数与父目录，拒绝非章节普通文档、工作区外文档及显式排除文档', async () => {
+			mockPlugin.settings.enableStrictChapterMode = true;
+			mockPlugin.settings.workspaceFolders = ['StandFolderB'];
+			syncRealEligibility();
+
+			const folderB = new TFolder('StandFolderB', 'StandFolderB');
+			const outsideFolder = new TFolder('OutsideFolder', 'OutsideFolder');
+			const namedChapter = Object.assign(new TFile('第1章.md', 'StandFolderB/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: folderB
+			});
+			const plainDoc = Object.assign(new TFile('draft-notes.md', 'StandFolderB/draft-notes.md'), {
+				basename: 'draft-notes',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: folderB
+			});
+			const outsideChapter = Object.assign(new TFile('第1章.md', 'OutsideFolder/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: outsideFolder
+			});
+			const excludedChapter = Object.assign(new TFile('第2章.md', 'StandFolderB/第2章.md'), {
+				basename: '第2章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: folderB,
+				frontmatter: { 'exclude-word-count': true }
+			});
+
+			const env = createTestEnvironment([folderB, outsideFolder, namedChapter, plainDoc, outsideChapter, excludedChapter], { disableSynthesizedNovelInfo: true });
+			Object.assign(view, { app: env.app });
+			mockPlugin.cacheManager.getFolderWordCount = vi.fn((f: string) => f === 'StandFolderB' ? 3500 : 0);
+
+			// 激活工作区内且符合命名规则的有效章节
+			env.setActiveMarkdown(namedChapter);
+			await view.updateData(true);
+
+			// 断言：顶部显示直接父目录及字数
+			expect(view.workNameEl.innerText).toBe('StandFolderB');
+			expect(view.workWordCountEl.innerText).toBe('3,500字');
+			// 断言：章节卡片与章节目标行正常显示，且字数取自该章节
+			expect(view.chapterStatusCardEl.hidden).toBe(false);
+			expect(view.chapterSectionEls.every((el: HTMLElement) => !el.hidden)).toBe(true);
+			expect(mockPlugin.statisticsManager.getCoreStats).toHaveBeenLastCalledWith(namedChapter);
+			expect(view.todayWordEl.innerText).toBe('2,000');
+			expect(view.goalWordEl.innerText).toBe('2,000');
+
+			// 切换到同目录下非章节普通文档：在严格模式下应被拒绝
+			env.setActiveMarkdown(plainDoc);
+			await view.updateData(true);
+			expect(view.chapterStatusCardEl.hidden).toBe(true);
+			expect(view.chapterSectionEls.every((el: HTMLElement) => el.hidden)).toBe(true);
+			expect(mockPlugin.statisticsManager.getCoreStats).toHaveBeenLastCalledWith(null);
+			expect(view.todayWordEl.innerText).toBe('0');
+
+			// 切换到工作区外的命名章节：即使符合严格章节命名，也应被真实 isFileInWorkspace 拒绝
+			env.setActiveMarkdown(outsideChapter);
+			await view.updateData(true);
+			expect(view.chapterStatusCardEl.hidden).toBe(true);
+			expect(view.chapterSectionEls.every((el: HTMLElement) => el.hidden)).toBe(true);
+			expect(mockPlugin.statisticsManager.getCoreStats).toHaveBeenLastCalledWith(null);
+
+			// 切换到带 frontmatter exclude-word-count 的章节：被真实 isExcludedFromWordCount 拒绝
+			env.setActiveMarkdown(excludedChapter);
+			await view.updateData(true);
+			expect(view.chapterStatusCardEl.hidden).toBe(true);
+			expect(view.chapterSectionEls.every((el: HTMLElement) => el.hidden)).toBe(true);
+			expect(mockPlugin.statisticsManager.getCoreStats).toHaveBeenLastCalledWith(null);
+		});
+
+		it('2. 非严格模式：普通无标记 Markdown 文档亦可作为有效正文显示章节统计，但工作区外文档被拒绝', async () => {
+			mockPlugin.settings.enableStrictChapterMode = false;
+			mockPlugin.settings.workspaceFolders = ['StandFolderB'];
+			syncRealEligibility();
+
+			const folderB = new TFolder('StandFolderB', 'StandFolderB');
+			const outsideFolder = new TFolder('OutsideFolder', 'OutsideFolder');
+			const plainDoc = Object.assign(new TFile('plain-article.md', 'StandFolderB/plain-article.md'), {
+				basename: 'plain-article',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: folderB
+			});
+			const outsideDoc = Object.assign(new TFile('plain-article.md', 'OutsideFolder/plain-article.md'), {
+				basename: 'plain-article',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: outsideFolder
+			});
+
+			const env = createTestEnvironment([folderB, outsideFolder, plainDoc, outsideDoc], { disableSynthesizedNovelInfo: true });
+			Object.assign(view, { app: env.app });
+			mockPlugin.cacheManager.getFolderWordCount = vi.fn((f: string) => f === 'StandFolderB' ? 1200 : 0);
+
+			env.setActiveMarkdown(plainDoc);
+			await view.updateData(true);
+
+			expect(view.workNameEl.innerText).toBe('StandFolderB');
+			expect(view.chapterStatusCardEl.hidden).toBe(false);
+			expect(view.chapterSectionEls.every((el: HTMLElement) => !el.hidden)).toBe(true);
+			expect(mockPlugin.statisticsManager.getCoreStats).toHaveBeenLastCalledWith(plainDoc);
+
+			// 切换到工作区外普通文档：被拒绝
+			env.setActiveMarkdown(outsideDoc);
+			await view.updateData(true);
+			expect(view.chapterStatusCardEl.hidden).toBe(true);
+			expect(view.chapterSectionEls.every((el: HTMLElement) => el.hidden)).toBe(true);
+			expect(mockPlugin.statisticsManager.getCoreStats).toHaveBeenLastCalledWith(null);
+		});
+
+		it('3. 无任何既有保留作品时：独立无标记章节独立展示字数，不凭空捏造作品或任务，保留状态为 null', async () => {
+			mockPlugin.settings.enableStrictChapterMode = true;
+			mockPlugin.settings.workspaceFolders = [];
+			syncRealEligibility();
+
+			const folderB = new TFolder('StandFolderB', 'StandFolderB');
+			const chapterB = Object.assign(new TFile('第1章.md', 'StandFolderB/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: folderB
+			});
+
+			const env = createTestEnvironment([folderB, chapterB], { disableSynthesizedNovelInfo: true });
+			Object.assign(view, { app: env.app });
+			mockPlugin.cacheManager.getFolderWordCount = vi.fn((f: string) => f === 'StandFolderB' ? 2500 : 0);
+
+			(view as unknown as { lastActiveFolderPath: string | null }).lastActiveFolderPath = null;
+			env.setActiveMarkdown(chapterB);
+			await view.updateData(true);
+
+			expect(view.workNameEl.innerText).toBe('StandFolderB');
+			expect(view.workGoalEl.hidden).toBe(true);
+			expect(view.taskSectionEls.every((el: HTMLElement) => el.hidden)).toBe(true);
+			expect(view.chapterStatusCardEl.hidden).toBe(false);
+			expect(view.chapterSectionEls.every((el: HTMLElement) => !el.hidden)).toBe(true);
+			expect(view.getState().currentBookPath).toBeNull();
+		});
+
+		it('4. 标记作品 A -> 无标记独立章节 B -> 侧边栏 -> 工作台/关闭：无跨作品泄漏且作品记忆维持 A', async () => {
+			mockPlugin.settings.enableStrictChapterMode = true;
+			mockPlugin.settings.workspaceFolders = ['NovelA', 'StandFolderB'];
+			syncRealEligibility();
+
+			const novelA = new TFolder('NovelA', 'NovelA');
+			const infoFileA = Object.assign(new TFile('作品信息.md', 'NovelA/作品信息.md'), {
+				basename: '作品信息',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+			const chapterA = Object.assign(new TFile('第1章.md', 'NovelA/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+
+			const standFolderB = new TFolder('StandFolderB', 'StandFolderB');
+			const chapterB = Object.assign(new TFile('第1章.md', 'StandFolderB/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: standFolderB
+			});
+
+			const env = createTestEnvironment([novelA, infoFileA, chapterA, standFolderB, chapterB], { disableSynthesizedNovelInfo: true });
+			env.app.vault.cachedRead = vi.fn((file: import('obsidian').TFile) => {
+				if (file.path === 'NovelA/作品信息.md') return Promise.resolve('Word Goal: 80000');
+				return Promise.resolve('');
+			});
+			Object.assign(view, { app: env.app });
+			mockPlugin.homepageManager = {
+				...mockPlugin.homepageManager,
+				findNovelInfoFile: vi.fn((f: string) => f === 'NovelA' ? infoFileA : null)
+			} as unknown as typeof mockPlugin.homepageManager;
+			mockPlugin.cacheManager.getFolderWordCount = vi.fn((f: string) => f === 'NovelA' ? 60000 : (f === 'StandFolderB' ? 4000 : 0));
+
+			const taskFileA = Object.assign(new TFile('任务.md', 'NovelA/任务.md'), { parent: novelA });
+			mockPlugin.taskManager = {
+				...mockTaskManager,
+				getTaskFile: vi.fn((f: string) => f === 'NovelA' ? taskFileA : null),
+				loadEntries: vi.fn().mockResolvedValue([{ period: '2026-10-17', wordTarget: 5000, completedWords: 1000, endDate: '2026-10-20' }]),
+				getActiveTask: vi.fn((entries: TaskEntry[]) => entries[0]),
+				calcProgress: vi.fn(() => 1000)
+			} as unknown as TaskManager;
+
+			// 步骤 1：激活作品 A
+			env.setActiveMarkdown(chapterA);
+			await view.updateData(true);
+			expect(view.workNameEl.innerText).toBe('NovelA');
+			expect(view.workGoalEl.hidden).toBe(false);
+			expect(view.taskSectionEls.every((el: HTMLElement) => !el.hidden)).toBe(true);
+			expect(view.getState().currentBookPath).toBe('NovelA');
+
+			// 步骤 2：切换到无标记独立章节 B
+			env.setActiveMarkdown(chapterB);
+			await view.updateData(true);
+
+			// 顶部展示当前 B 的直接父目录与字数
+			expect(view.workNameEl.innerText).toBe('StandFolderB');
+			expect(view.workWordCountEl.innerText).toBe('4,000字');
+			// 严格隔离：不泄露 A 的总目标进度与任务
+			expect(view.workGoalEl.hidden).toBe(true);
+			expect(view.taskSectionEls.every((el: HTMLElement) => el.hidden)).toBe(true);
+			// 章节卡片与字数正确显示 B
+			expect(view.chapterStatusCardEl.hidden).toBe(false);
+			expect(view.chapterSectionEls.every((el: HTMLElement) => !el.hidden)).toBe(true);
+			expect(view.chapterTitleEl.innerText).toBe('第1章');
+			// 核心状态记忆保持为 A（不被临时展示目录覆盖）
+			expect(view.getState().currentBookPath).toBe('NovelA');
+
+			// 步骤 3：点击侧边栏（主工作区保留活跃文档 B）
+			env.setActiveSidebar('writing-status-view');
+			await view.updateData(true);
+			expect(view.workNameEl.innerText).toBe('StandFolderB');
+			expect(view.chapterStatusCardEl.hidden).toBe(false);
+			expect(view.getState().currentBookPath).toBe('NovelA');
+
+			// 步骤 4：切换到工作台
+			env.setActiveWorkbench('NovelA');
+			await view.updateData(true);
+			expect(view.workNameEl.innerText).toBe('NovelA');
+			expect(view.chapterStatusCardEl.hidden).toBe(true);
+			expect(view.chapterSectionEls.every((el: HTMLElement) => el.hidden)).toBe(true);
+
+			// 步骤 5：切回无标记章节 B
+			env.setActiveMarkdown(chapterB);
+			await view.updateData(true);
+			expect(view.workNameEl.innerText).toBe('StandFolderB');
+			expect(view.chapterStatusCardEl.hidden).toBe(false);
+
+			// 步骤 6：关闭所有文档
+			env.closeAllDocuments();
+			await view.updateData(true);
+			expect(view.workNameEl.innerText).toBe('NovelA');
+			expect(view.chapterStatusCardEl.hidden).toBe(true);
+			expect(view.chapterSectionEls.every((el: HTMLElement) => el.hidden)).toBe(true);
+			expect(view.getState().currentBookPath).toBe('NovelA');
+		});
+
+		it.each([false, true])('5. 已识别作品的卷内章节展示作品范围，无标记根目录章节保留兜底（strict=%s）', async (strict) => {
+			mockPlugin.settings.enableStrictChapterMode = strict;
+			mockPlugin.settings.workspaceFolders = [];
+			syncRealEligibility();
+
+			const novelA = new TFolder('NovelA', 'NovelA');
+			const volume1 = Object.assign(new TFolder('第一卷', 'NovelA/第一卷'), { parent: novelA });
+			const section = Object.assign(new TFolder('Section', 'NovelA/第一卷/Section'), { parent: volume1 });
+			const infoFileA = Object.assign(new TFile('作品信息.md', 'NovelA/作品信息.md'), {
+				basename: '作品信息',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+			const chapterV1 = Object.assign(new TFile('第1章.md', 'NovelA/第一卷/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: volume1
+			});
+			const rootChapter = Object.assign(new TFile('第1章.md', '第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: new TFolder('/', '/')
+			});
+			const nestedChapter = Object.assign(new TFile('第2章.md', 'NovelA/第一卷/Section/第2章.md'), {
+				basename: '第2章', extension: 'md', stat: { mtime: 1000 }, parent: section
+			});
+
+			const env = createTestEnvironment([novelA, volume1, section, infoFileA, chapterV1, nestedChapter, rootChapter], { disableSynthesizedNovelInfo: true });
+			env.app.vault.cachedRead = vi.fn((file: TFile) => Promise.resolve(file === infoFileA ? 'Word Goal: 100000' : ''));
+			Object.assign(view, { app: env.app });
+			mockPlugin.homepageManager = {
+				...mockPlugin.homepageManager,
+				findNovelInfoFile: vi.fn((f: string) => f === 'NovelA' ? infoFileA : null)
+			} as unknown as typeof mockPlugin.homepageManager;
+			mockPlugin.cacheManager.getFolderWordCount = vi.fn((f: string) => {
+				if (f === 'NovelA/第一卷') return 8000;
+				if (f === 'NovelA') return 60000;
+				if (f === '/' || f === '') return 15000;
+				return 0;
+			});
+
+			const taskFileA = Object.assign(new TFile('任务.md', 'NovelA/任务.md'), { parent: novelA });
+			mockPlugin.taskManager = {
+				...mockTaskManager,
+				getTaskFile: vi.fn((f: string) => f === 'NovelA' ? taskFileA : null),
+				loadEntries: vi.fn().mockResolvedValue([{ period: '2026-10-17', wordTarget: 5000, completedWords: 2000, endDate: '2026-10-20' }]),
+				getActiveTask: vi.fn((entries: TaskEntry[]) => entries[0]),
+				calcProgress: vi.fn(() => 2000)
+			} as unknown as TaskManager;
+
+			// 1. 激活卷子目录章节
+			env.setActiveMarkdown(chapterV1);
+			await view.updateData(true);
+
+			// 已识别作品时，名称、总字数和目标保持同一作品范围。
+			expect(view.workNameEl.innerText).toBe('NovelA');
+			expect(view.workWordCountEl.innerText).toBe('60,000字');
+			expect(view.workGoalEl.hidden).toBe(false);
+			// 作品级任务依然正确保留
+			expect(view.taskSectionEls.every((el: HTMLElement) => !el.hidden)).toBe(true);
+			expect(mockPlugin.taskManager.getTaskFile).toHaveBeenCalledWith('NovelA');
+			// 章节行与章节卡片可见
+			expect(view.chapterStatusCardEl.hidden).toBe(false);
+			expect(view.chapterSectionEls.every((el: HTMLElement) => !el.hidden)).toBe(true);
+
+			// 同一作品更深层目录的章节也保持作品范围。
+			env.setActiveMarkdown(nestedChapter);
+			await view.updateData(true);
+			expect(view.workNameEl.innerText).toBe('NovelA');
+			expect(view.workWordCountEl.innerText).toBe('60,000字');
+			expect(view.workGoalEl.hidden).toBe(false);
+			expect(view.chapterTitleEl.innerText).toBe('第2章');
+			expect(view.getState().currentBookPath).toBe('NovelA');
+
+			// 2. 激活根目录直接章节
+			env.setActiveMarkdown(rootChapter);
+			await view.updateData(true);
+
+			// 顶部显示本地化的根目录名称
+			expect(view.workNameEl.innerText).toBe('根目录');
+			expect(view.workWordCountEl.innerText).toBe('15,000字');
+			expect(view.workGoalEl.hidden).toBe(true);
+			expect(view.chapterStatusCardEl.hidden).toBe(false);
+			expect(view.chapterSectionEls.every((el: HTMLElement) => !el.hidden)).toBe(true);
+		});
+
+		it('6. 功能性排除项检验：设定、伏笔、主页及正文字数排除前置属性均被真实 CacheManager 拒绝', async () => {
+			mockPlugin.settings.enableStrictChapterMode = true;
+			mockPlugin.settings.workspaceFolders = ['NovelA'];
+			mockPlugin.settings.loreFolderName = '设定';
+			syncRealEligibility();
+
+			const novelA = new TFolder('NovelA', 'NovelA');
+			const loreFolder = Object.assign(new TFolder('设定', 'NovelA/设定'), { parent: novelA });
+			const loreFile = Object.assign(new TFile('人物.md', 'NovelA/设定/人物.md'), { parent: loreFolder, extension: 'md' });
+			const foreshadowingFile = Object.assign(new TFile('伏笔.md', 'NovelA/伏笔.md'), { parent: novelA, extension: 'md' });
+			const homepageFile = Object.assign(new TFile('创作主页.md', '创作主页.md'), { extension: 'md' });
+			const excludedChapter = Object.assign(new TFile('第2章.md', 'NovelA/第2章.md'), {
+				parent: novelA,
+				extension: 'md',
+				frontmatter: { 'exclude-word-count': true }
+			});
+
+			const env = createTestEnvironment([novelA, loreFolder, loreFile, foreshadowingFile, homepageFile, excludedChapter], { disableSynthesizedNovelInfo: true });
+			Object.assign(view, { app: env.app });
+
+			mockPlugin.characterManager.isLorePath = vi.fn((_book: string, parentPath: string) => parentPath.includes('设定'));
+			mockPlugin.foreshadowingManager = {
+				findForeshadowingFile: vi.fn((folder: string) => folder === 'NovelA' ? foreshadowingFile : null)
+			} as unknown as typeof mockPlugin.foreshadowingManager;
+			mockPlugin.homepageManager = {
+				...mockPlugin.homepageManager,
+				getHomepageFilePath: vi.fn(() => '创作主页.md')
+			} as unknown as typeof mockPlugin.homepageManager;
+
+			for (const file of [loreFile, foreshadowingFile, homepageFile, excludedChapter]) {
+				env.setActiveMarkdown(file);
+				await view.updateData(true);
+				expect(view.chapterStatusCardEl.hidden).toBe(true);
+				expect(view.chapterSectionEls.every((el: HTMLElement) => el.hidden)).toBe(true);
+				expect(mockPlugin.statisticsManager.getCoreStats).toHaveBeenLastCalledWith(null);
+			}
+		});
+
+		it('7. 切换时作品 A 异步挂起读取不阻塞独立章节 B 的字数渲染，完成时不污染 B', async () => {
+			mockPlugin.settings.enableStrictChapterMode = true;
+			mockPlugin.settings.workspaceFolders = ['NovelA', 'StandFolderB'];
+			syncRealEligibility();
+
+			const novelA = new TFolder('NovelA', 'NovelA');
+			const infoFileA = Object.assign(new TFile('作品信息.md', 'NovelA/作品信息.md'), {
+				basename: '作品信息',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+			const chapterA = Object.assign(new TFile('第1章.md', 'NovelA/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+			const folderB = new TFolder('StandFolderB', 'StandFolderB');
+			const chapterB = Object.assign(new TFile('第1章.md', 'StandFolderB/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: folderB
+			});
+
+			const env = createTestEnvironment([novelA, infoFileA, chapterA, folderB, chapterB], { disableSynthesizedNovelInfo: true });
+			Object.assign(view, { app: env.app });
+			mockPlugin.homepageManager = {
+				...mockPlugin.homepageManager,
+				findNovelInfoFile: vi.fn((f: string) => f === 'NovelA' ? infoFileA : null)
+			} as unknown as typeof mockPlugin.homepageManager;
+			mockPlugin.cacheManager.getFolderWordCount = vi.fn((f: string) => f === 'StandFolderB' ? 4200 : 50000);
+
+			// 1. 先激活 A
+			env.setActiveMarkdown(chapterA);
+			await view.updateData(true);
+			expect(view.workNameEl.innerText).toBe('NovelA');
+
+			// 2. 挂起 A 的作品信息读取
+			const delayed = env.setDelayedCachedRead(f => f.path === 'NovelA/作品信息.md');
+
+			// 3. 在 A 活跃时启动带 force 的 updateData，确认 cachedRead(infoFileA) 触发且 Promise 尚未 resolve
+			const pendingUpdateA = view.updateData(true);
+			expect(env.app.vault.cachedRead).toHaveBeenCalledWith(infoFileA);
+
+			// 4. 切换到独立章节 B：由于 B 无作品信息，无需等待 A 的挂起读取即可直接完成渲染
+			env.setActiveMarkdown(chapterB);
+			const updatePromiseB = view.updateData(true);
+
+			// B 的章节及字数立刻渲染
+			await updatePromiseB;
+			expect(view.workNameEl.innerText).toBe('StandFolderB');
+			expect(view.todayWordEl.innerText).toBe('2,000');
+			expect(view.chapterStatusCardEl.hidden).toBe(false);
+			expect(view.workGoalEl.hidden).toBe(true);
+
+			// 5. A 的挂起读取晚到 resolve，并等待 pendingUpdateA 完成
+			delayed.resolve('Word Goal: 80000');
+			await pendingUpdateA;
+
+			// 验证 B 依然维持自身展示，A 的晚到回调不破坏 B
+			expect(view.workNameEl.innerText).toBe('StandFolderB');
+			expect(view.todayWordEl.innerText).toBe('2,000');
+			expect(view.chapterStatusCardEl.hidden).toBe(false);
+			expect(view.workGoalEl.hidden).toBe(true);
+			expect(view.taskSectionEls.every((el: HTMLElement) => el.hidden)).toBe(true);
+			expect(view.getState().currentBookPath).toBe('NovelA');
+		});
+
+		it('8. 独立章节文件在当前目录或跨目录重命名/移动时，能够正确触发事件刷新', async () => {
+			vi.useFakeTimers();
+			mockPlugin.settings.enableStrictChapterMode = true;
+			mockPlugin.settings.workspaceFolders = [];
+			syncRealEligibility();
+
+			const folderB = new TFolder('StandFolderB', 'StandFolderB');
+			const folderC = new TFolder('StandFolderC', 'StandFolderC');
+			const chapterB1 = Object.assign(new TFile('第1章.md', 'StandFolderB/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: folderB
+			});
+
+			const deepNovel = new TFolder('DeepNovel', 'DeepNovel');
+			const deepVolume = Object.assign(new TFolder('第一卷', 'DeepNovel/第一卷'), { parent: deepNovel });
+			const chapterDeep = Object.assign(new TFile('第1章.md', 'DeepNovel/第一卷/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: deepVolume
+			});
+
+			const env = createTestEnvironment([folderB, folderC, chapterB1, deepNovel, deepVolume, chapterDeep], { disableSynthesizedNovelInfo: true });
+			(mockLeaf as unknown as { app: unknown }).app = env.app;
+			const newView = new WritingStatusView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, mockPlugin);
+			attachMockElements(newView);
+			Object.assign(newView, { app: env.app });
+
+			mockPlugin.cacheManager.getFolderWordCount = vi.fn((f: string) => {
+				if (f === 'StandFolderB') return 3000;
+				if (f === 'StandFolderC') return 9900;
+				if (f === 'DeepNovel/第一卷') return 5500;
+				if (f === 'DeepNovel_Renamed/第一卷') return 6600;
+				return 0;
+			});
+
+			try {
+				env.setActiveMarkdown(chapterB1);
+				await newView.updateData(true);
+				expect(newView.workNameEl.innerText).toBe('StandFolderB');
+				expect(newView.chapterTitleEl.innerText).toBe('第1章');
+
+				// 子用例 1：同一 TFile 跨目录重命名/移动，仅触发 rename 事件，不手动调用 updateData
+				const oldPathA = chapterB1.path;
+				chapterB1.name = '第2章.md';
+				chapterB1.basename = '第2章';
+				chapterB1.path = 'StandFolderC/第2章.md';
+				chapterB1.parent = folderC;
+				env.vaultFiles.delete(oldPathA);
+				env.vaultFiles.set(chapterB1.path, chapterB1);
+
+				env.triggerVaultEvent?.('rename', chapterB1, oldPathA);
+				await vi.advanceTimersByTimeAsync(150);
+
+				expect(newView.workNameEl.innerText).toBe('StandFolderC');
+				expect(newView.workWordCountEl.innerText).toBe('9,900字');
+				expect(newView.chapterTitleEl.innerText).toBe('第2章');
+				expect(newView.chapterStatusCardEl.hidden).toBe(false);
+
+				// 子用例 2：祖先目录重命名（DeepNovel -> DeepNovel_Renamed）
+				env.setActiveMarkdown(chapterDeep);
+				await newView.updateData(true);
+				expect(newView.workNameEl.innerText).toBe('第一卷');
+				expect(newView.chapterTitleEl.innerText).toBe('第1章');
+
+				const oldDeepPath = 'DeepNovel';
+				deepNovel.name = 'DeepNovel_Renamed';
+				deepNovel.path = 'DeepNovel_Renamed';
+				deepVolume.path = 'DeepNovel_Renamed/第一卷';
+				const oldChapterPath = chapterDeep.path;
+				chapterDeep.path = 'DeepNovel_Renamed/第一卷/第1章.md';
+				env.vaultFiles.delete(oldChapterPath);
+				env.vaultFiles.set(chapterDeep.path, chapterDeep);
+				env.vaultFiles.delete(oldDeepPath);
+				env.vaultFiles.set(deepNovel.path, deepNovel);
+
+				env.triggerVaultEvent?.('rename', deepNovel, oldDeepPath);
+				await vi.advanceTimersByTimeAsync(150);
+
+				expect(newView.workNameEl.innerText).toBe('第一卷');
+				expect(newView.chapterTitleEl.innerText).toBe('第1章');
+				expect(newView.chapterStatusCardEl.hidden).toBe(false);
+				expect(newView.workWordCountEl.innerText).toBe('6,600字');
+
+				// 子用例 3：有效章节重命名为普通文档（第1章.md -> notes.md），通过真实 eligibility 隐藏章节卡片
+				const oldCPath = chapterDeep.path;
+				chapterDeep.name = 'notes.md';
+				chapterDeep.basename = 'notes';
+				chapterDeep.path = 'DeepNovel_Renamed/第一卷/notes.md';
+				env.vaultFiles.delete(oldCPath);
+				env.vaultFiles.set(chapterDeep.path, chapterDeep);
+
+				env.triggerVaultEvent?.('rename', chapterDeep, oldCPath);
+				await vi.advanceTimersByTimeAsync(150);
+
+				expect(newView.chapterStatusCardEl.hidden).toBe(true);
+				expect(newView.chapterSectionEls.every((el: HTMLElement) => el.hidden)).toBe(true);
+
+				// 子用例 4：普通笔记重命名为有效章节（notes.md -> 第3章.md），此时原 currentChapterFile 为 null，事件依然触发刷新
+				const oldDPath = chapterDeep.path;
+				chapterDeep.name = '第3章.md';
+				chapterDeep.basename = '第3章';
+				chapterDeep.path = 'DeepNovel_Renamed/第一卷/第3章.md';
+				env.vaultFiles.delete(oldDPath);
+				env.vaultFiles.set(chapterDeep.path, chapterDeep);
+
+				env.triggerVaultEvent?.('rename', chapterDeep, oldDPath);
+				await vi.advanceTimersByTimeAsync(150);
+
+				expect(newView.chapterStatusCardEl.hidden).toBe(false);
+				expect(newView.chapterSectionEls.every((el: HTMLElement) => !el.hidden)).toBe(true);
+				expect(newView.chapterTitleEl.innerText).toBe('第3章');
+			} finally {
+				vi.useRealTimers();
+				await newView.onClose();
+			}
+		});
+
+		it('refreshes the loose chapter folder total when a sibling chapter changes', async () => {
+			vi.useFakeTimers();
+			mockPlugin.settings.workspaceFolders = [];
+			syncRealEligibility();
+			const folder = new TFolder('Drafts', 'Drafts');
+			const chapter = Object.assign(new TFile('第1章.md', 'Drafts/第1章.md'), { parent: folder });
+			const sibling = Object.assign(new TFile('第2章.md', 'Drafts/第2章.md'), { parent: folder });
+			const env = createTestEnvironment([folder, chapter, sibling], { disableSynthesizedNovelInfo: true });
+			(mockLeaf as unknown as { app: unknown }).app = env.app;
+			const liveView = new WritingStatusView(mockLeaf as unknown as import('obsidian').WorkspaceLeaf, mockPlugin);
+			attachMockElements(liveView);
+			const folderWords = vi.fn(() => 2000);
+			mockPlugin.cacheManager.getFolderWordCount = folderWords;
+			try {
+				env.setActiveMarkdown(chapter);
+				await liveView.updateData(true);
+				expect(liveView.workWordCountEl.innerText).toBe('2,000字');
+				folderWords.mockReturnValue(2500);
+				env.triggerMetadataEvent?.('changed', sibling);
+				await vi.advanceTimersByTimeAsync(150);
+				expect(liveView.workWordCountEl.innerText).toBe('2,500字');
+				expect(liveView.getState().currentBookPath).toBeNull();
+			} finally {
+				await liveView.onClose();
+				vi.useRealTimers();
+			}
+		});
+
+		it('9. 活跃于独立章节 B 时，新工作台通过 preferStatusViewContext 依然继承保留作品 A', async () => {
+			mockPlugin.settings.enableStrictChapterMode = true;
+			mockPlugin.settings.workspaceFolders = ['NovelA', 'StandFolderB'];
+			syncRealEligibility();
+
+			const novelA = new TFolder('NovelA', 'NovelA');
+			const infoFileA = Object.assign(new TFile('作品信息.md', 'NovelA/作品信息.md'), {
+				basename: '作品信息',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+			const chapterA = Object.assign(new TFile('第1章.md', 'NovelA/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+			const folderB = new TFolder('StandFolderB', 'StandFolderB');
+			const chapterB = Object.assign(new TFile('第1章.md', 'StandFolderB/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: folderB
+			});
+
+			const env = createTestEnvironment([novelA, infoFileA, chapterA, folderB, chapterB], { disableSynthesizedNovelInfo: true });
+			Object.assign(view, { app: env.app });
+
+			// 访问作品 A
+			env.setActiveMarkdown(chapterA);
+			await view.updateData(true);
+			expect(view.getState().currentBookPath).toBe('NovelA');
+
+			// 切换到独立章节 B（处于 workspaceFolders 内，但无任何作品标记）
+			env.setActiveMarkdown(chapterB);
+			await view.updateData(true);
+			expect(view.workNameEl.innerText).toBe('StandFolderB');
+			expect(view.getState().currentBookPath).toBe('NovelA');
+
+			// mock leaf of writing-status-view in app.workspace (严格类型，无 any)
+			vi.spyOn(env.app.workspace, 'getLeavesOfType').mockImplementation((type: string) => {
+				if (type === 'writing-status-view') {
+					return [{ view } as unknown as import('obsidian').WorkspaceLeaf];
+				}
+				return [];
+			});
+
+			// 新工作台打开时请求 preferStatusViewContext，正确解析为保留作品 A
+			const resolvedContext = getCurrentBookContext(env.app, mockPlugin, { preferStatusViewContext: true });
+			expect(resolvedContext).toBe('NovelA');
+		});
+	});
+
+	describe('WritingStatusView timeline section rendering and original-text jump', () => {
+		it('renders associated timeline nodes and events with jump capability', async () => {
+			const novelA = Object.assign(new TFolder(), { name: '作品A', path: '作品A' });
+			const infoFileA = Object.assign(new TFile('作品信息.md', '作品A/作品信息.md'), { parent: novelA });
+			const chapterA = Object.assign(new TFile('第1章.md', '作品A/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+			const timelineFile = Object.assign(new TFile('时间线.md', '作品A/时间线.md'), {
+				basename: '时间线',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+
+			const timelineContent = `## 2023-01-01
+- 事件1 [[第1章]] <!-- origin: 具体的第1章原文 -->
+- 事件2 [[第1章]]
+`;
+			const env = createTestEnvironment([novelA, infoFileA, chapterA, timelineFile], { disableSynthesizedNovelInfo: true });
+			(env.app.vault.cachedRead as ReturnType<typeof vi.fn>).mockImplementation((file: TFile) => {
+				if (file.path === timelineFile.path) return Promise.resolve(timelineContent);
+				return Promise.resolve('');
+			});
+
+			mockPlugin.timelineManager = {
+				findTimelineFile: vi.fn((folder: string) => folder === '作品A' ? timelineFile : null),
+				parseEntries: vi.fn(() => [
+					{
+						time: '2023-01-01',
+						type: '主线',
+						description: '事件1\n事件2',
+						chapter: '[[第1章]]',
+						rawBlock: '',
+						items: [
+							{ description: '事件1', chapter: '[[第1章]]', origin: '具体的第1章原文' },
+							{ description: '事件2', chapter: '[[第1章]]' }
+						]
+					}
+				]),
+				getTimelineNodesForChapter: vi.fn(() => [
+					{
+						time: '2023-01-01',
+						type: '主线',
+						items: [
+							{ description: '事件1', chapter: '[[第1章]]', origin: '具体的第1章原文' },
+							{ description: '事件2', chapter: '[[第1章]]' }
+						],
+						entry: { time: 'Day 1', description: '', chapter: '', rawBlock: '' }
+					}
+				])
+			};
+
+			Object.assign(view, { app: env.app });
+			env.setActiveMarkdown(chapterA);
+
+			const locateSpy = vi.spyOn(LeafUtils, 'smartLocateAndHighlight').mockResolvedValue(true);
+
+			await view.updateData(true);
+
+			// Should render timeline section
+			const timelineSection = Array.from(view.chapterBadgesContainer.children).find(
+				child => child.className?.includes('is-timeline')
+			);
+			expect(timelineSection).toBeDefined();
+
+			// Should find node time
+			const nodeTimes = Array.from(timelineSection!.children).flatMap(c =>
+				Array.from(c.children)?.filter(sub => sub.className?.includes('wn-chapter-timeline-node-time')) || []
+			);
+			expect(nodeTimes).toHaveLength(1);
+			expect(nodeTimes[0].textContent).toContain('2023-01-01');
+
+			// Should find items
+			const items = Array.from(timelineSection!.children).flatMap(c =>
+				Array.from(c.children)?.filter(sub => sub.className?.includes('wn-chapter-status-item')) || []
+			);
+			expect(items).toHaveLength(2);
+
+			// Item 1 has origin -> wn-clickable and click triggers jump with exact origin
+			const item1 = items[0];
+			expect(item1.textContent).toBe('事件1');
+			expect(item1.className).toContain('wn-clickable');
+			const clickHandlers1 = (item1.addEventListener as ReturnType<typeof vi.fn>).mock.calls.filter(call => call[0] === 'click');
+			expect(clickHandlers1.length).toBeGreaterThan(0);
+			const clickEvt1 = { stopPropagation: vi.fn(), preventDefault: vi.fn() };
+			clickHandlers1[0][1](clickEvt1);
+			expect(locateSpy).toHaveBeenCalledWith(env.app, chapterA, ['具体的第1章原文']);
+
+			// Item 2 has no origin -> stays informational, NO wn-clickable, no click listener for jump
+			const item2 = items[1];
+			expect(item2.textContent).toBe('事件2');
+			expect(item2.className).not.toContain('wn-clickable');
+			const clickHandlers2 = (item2.addEventListener as ReturnType<typeof vi.fn>).mock.calls.filter(call => call[0] === 'click');
+			expect(clickHandlers2.length).toBe(0);
+
+			locateSpy.mockRestore();
+		});
+
+		it('refreshes timeline section on mtime change, file deletion, and file creation', async () => {
+			const novelA = Object.assign(new TFolder(), { name: '作品A', path: '作品A' });
+			const infoFileA = Object.assign(new TFile('作品信息.md', '作品A/作品信息.md'), { parent: novelA });
+			const chapterA = Object.assign(new TFile('第1章.md', '作品A/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+			const timelineFile = Object.assign(new TFile('时间线.md', '作品A/时间线.md'), {
+				basename: '时间线',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+
+			const env = createTestEnvironment([novelA, infoFileA, chapterA, timelineFile], { disableSynthesizedNovelInfo: true });
+			Object.assign(view, { app: env.app });
+			env.setActiveMarkdown(chapterA);
+
+			let timelineNodes = [
+				{
+					time: '2023-01-01',
+					items: [{ description: '事件版本1', chapter: '[[第1章]]' }],
+					entry: { time: 'Day 1', description: '', chapter: '', rawBlock: '' }
+				}
+			];
+			let hasTimelineFile = true;
+
+			mockPlugin.timelineManager = {
+				findTimelineFile: vi.fn((folder: string) => hasTimelineFile && folder === '作品A' ? timelineFile : null),
+				parseEntries: vi.fn(() => []),
+				getTimelineNodesForChapter: vi.fn(() => timelineNodes)
+			};
+
+			// 1. Initial render
+			await view.updateData(true);
+			let timelineSection = Array.from(view.chapterBadgesContainer.children).find(
+				child => child.className?.includes('is-timeline')
+			);
+			expect(timelineSection).toBeDefined();
+
+			// 2. Only timeline mtime changed (chapter mtime unchanged)
+			timelineFile.stat.mtime = 2000;
+			timelineNodes = [
+				{
+					time: '2023-01-01',
+					items: [{ description: '事件版本2', chapter: '[[第1章]]' }],
+					entry: { time: 'Day 1', description: '', chapter: '', rawBlock: '' }
+				}
+			];
+			await view.updateData(true);
+			timelineSection = Array.from(view.chapterBadgesContainer.children).find(
+				child => child.className?.includes('is-timeline')
+			);
+			const items = Array.from(timelineSection!.children).flatMap(c =>
+				Array.from(c.children)?.filter(sub => sub.className?.includes('wn-chapter-status-item')) || []
+			);
+			expect(items[0].textContent).toBe('事件版本2');
+
+			// 3. Timeline file deleted
+			hasTimelineFile = false;
+			await view.updateData(true);
+			timelineSection = Array.from(view.chapterBadgesContainer.children).find(
+				child => child.className?.includes('is-timeline')
+			);
+			expect(timelineSection).toBeUndefined();
+
+			// 4. Missing-file recovery (timeline file created)
+			hasTimelineFile = true;
+			timelineFile.stat.mtime = 3000;
+			await view.updateData(true);
+			timelineSection = Array.from(view.chapterBadgesContainer.children).find(
+				child => child.className?.includes('is-timeline')
+			);
+			expect(timelineSection).toBeDefined();
+		});
+
+		it('does not display timeline section or stale associations for unmarked chapters', async () => {
+			const novelA = Object.assign(new TFolder(), { name: '作品A', path: '作品A' });
+			const infoFileA = Object.assign(new TFile('作品信息.md', '作品A/作品信息.md'), { parent: novelA });
+			const chapterA = Object.assign(new TFile('第1章.md', '作品A/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+			const timelineFile = Object.assign(new TFile('时间线.md', '作品A/时间线.md'), {
+				basename: '时间线',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+
+			const unmarkedFolder = Object.assign(new TFolder(), { name: '未标记目录', path: '未标记目录' });
+			const unmarkedChapter = Object.assign(new TFile('第1章.md', '未标记目录/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: unmarkedFolder
+			});
+
+			const env = createTestEnvironment([novelA, infoFileA, chapterA, timelineFile, unmarkedFolder, unmarkedChapter], { disableSynthesizedNovelInfo: true });
+			Object.assign(view, { app: env.app });
+
+			mockPlugin.timelineManager = {
+				findTimelineFile: vi.fn((folder: string) => folder === '作品A' ? timelineFile : null),
+				parseEntries: vi.fn(() => []),
+				getTimelineNodesForChapter: vi.fn(() => [
+					{
+						time: '2023-01-01',
+						items: [{ description: '作品A时间事件', chapter: '[[第1章]]' }],
+						entry: { time: 'Day 1', description: '', chapter: '', rawBlock: '' }
+					}
+				])
+			};
+
+			// 1. Visit novelA chapter
+			env.setActiveMarkdown(chapterA);
+			await view.updateData(true);
+			let timelineSection = Array.from(view.chapterBadgesContainer.children).find(
+				child => child.className?.includes('is-timeline')
+			);
+			expect(timelineSection).toBeDefined();
+
+			// 2. Switch to unmarked chapter outside any recognized book
+			env.setActiveMarkdown(unmarkedChapter);
+			await view.updateData(true);
+
+			// Unmarked chapter should show card but have NO timeline section
+			timelineSection = Array.from(view.chapterBadgesContainer.children).find(
+				child => child.className?.includes('is-timeline')
+			);
+			expect(timelineSection).toBeUndefined();
+		});
+
+		it('handles delayed timeline read and async read failure safely without overwriting or breaking other status', async () => {
+			const novelA = Object.assign(new TFolder(), { name: '作品A', path: '作品A' });
+			const infoFileA = Object.assign(new TFile('作品信息.md', '作品A/作品信息.md'), { parent: novelA });
+			const chapterA1 = Object.assign(new TFile('第1章.md', '作品A/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+			const chapterA2 = Object.assign(new TFile('第2章.md', '作品A/第2章.md'), {
+				basename: '第2章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+			const timelineFile = Object.assign(new TFile('时间线.md', '作品A/时间线.md'), {
+				basename: '时间线',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+
+			const env = createTestEnvironment([novelA, infoFileA, chapterA1, chapterA2, timelineFile], { disableSynthesizedNovelInfo: true });
+			Object.assign(view, { app: env.app });
+
+			mockPlugin.timelineManager = {
+				findTimelineFile: vi.fn((folder: string) => folder === '作品A' ? timelineFile : null),
+				parseEntries: vi.fn(() => []),
+				getTimelineNodesForChapter: vi.fn((file: TFile) => {
+					if (file.path === chapterA1.path) {
+						return [{ time: '2023-01-01', items: [{ description: '第1章事件', chapter: '[[第1章]]' }], entry: { time: 'Day 1', description: '', chapter: '', rawBlock: '' } }];
+					}
+					return [];
+				})
+			};
+
+			// Case 1: Delayed read during rapid chapter switch
+			env.setActiveMarkdown(chapterA1);
+			let readCallCount = 0;
+			const delayed = env.setDelayedCachedRead((file) => {
+				readCallCount++;
+				return readCallCount === 1 && file.path === timelineFile.path;
+			});
+
+			// Start update on chapterA1 (hangs at cachedRead)
+			const promise1 = view.updateData(true);
+			await vi.waitFor(() => expect(env.app.vault.cachedRead).toHaveBeenCalledWith(timelineFile));
+
+			// Immediately switch to chapterA2
+			env.setActiveMarkdown(chapterA2);
+			await view.updateData(true);
+
+			// Now resolve delayed chapterA1 timeline read
+			delayed.resolve('## 2023-01-01\n- 第1章事件 [[第1章]]');
+			await promise1;
+
+			// Active chapter is chapterA2; chapterA1's delayed timeline read must NOT overwrite it
+			expect(view.chapterTitleEl.innerText).toBe('第2章');
+			const timelineSection = Array.from(view.chapterBadgesContainer.children).find(
+				child => child.className?.includes('is-timeline')
+			);
+			expect(timelineSection).toBeUndefined();
+
+			// Case 2: Read failure does not throw or prevent chapter synopsis/status display
+			const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+			(env.app.vault.cachedRead as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error('Timeline disk failure'));
+
+			env.setActiveMarkdown(chapterA1);
+			await expect(view.updateData(true)).resolves.not.toThrow();
+
+			expect(view.chapterStatusCardEl.hidden).toBe(false);
+			expect(view.chapterTitleEl.innerText).toBe('第1章');
+			// A transient read failure must retry even without another file modification.
+			await view.updateData(true);
+			expect(Array.from(view.chapterBadgesContainer.children).some(child => child.className.includes('is-timeline'))).toBe(true);
+			consoleSpy.mockRestore();
+		});
+	});
+
+	describe('7-day mini-bar chart daily stats triggers', () => {
+		it('opens DailyStatsModal on column click/Enter/Space without bubbling to HistoryStatsModal', () => {
+			(globalThis as unknown as { window: { moment: typeof moment } }).window = { moment };
+			const today = moment().format('YYYY-MM-DD');
+
+			mockPlugin.historyManager = {
+				getHistory: vi.fn(() => ({
+					[today]: { focusMs: 1800000, slackMs: 0, addedWords: 400 }
+				})),
+				getWordRevision: vi.fn(() => 7)
+			};
+
+			const miniChartEl = new MockElement('wn-mini-chart-container');
+			const historyModalSpy = vi.spyOn(HistoryStatsModal.prototype, 'open').mockImplementation(() => {});
+			const dailyModalSpy = vi.spyOn(DailyStatsModal.prototype, 'open').mockImplementation(() => {});
+			miniChartEl.onclick = () => {
+				new HistoryStatsModal(mockLeaf as never, mockPlugin).open();
+			};
+
+			view.miniChartEl = miniChartEl as unknown as HTMLElement;
+			view.efficiencySummaryEl = new MockElement('wn-mini-efficiency-summary') as unknown as HTMLElement;
+			view.renderMiniChart(true);
+
+			const cols = miniChartEl.children;
+			expect(cols).toHaveLength(7);
+			const todayCol = cols[6];
+			expect(todayCol.hasClass('wn-daily-stats-trigger')).toBe(true);
+			expect(todayCol.getAttribute('role')).toBe('button');
+			expect(todayCol.getAttribute('tabindex')).toBe('0');
+			expect(todayCol.children[0]?.getAttribute('title')).toBeNull();
+
+			const stopProp = vi.fn();
+			todayCol.dispatchEvent('click', { stopPropagation: stopProp });
+			expect(stopProp).toHaveBeenCalledOnce();
+			expect(dailyModalSpy).toHaveBeenCalledTimes(1);
+			expect(historyModalSpy).not.toHaveBeenCalled();
+
+			const enterEvt = { key: 'Enter', preventDefault: vi.fn(), stopPropagation: vi.fn() };
+			todayCol.dispatchEvent('keydown', enterEvt);
+			expect(enterEvt.preventDefault).toHaveBeenCalledOnce();
+			expect(enterEvt.stopPropagation).toHaveBeenCalledOnce();
+			expect(dailyModalSpy).toHaveBeenCalledTimes(2);
+
+			historyModalSpy.mockRestore();
+			dailyModalSpy.mockRestore();
+		});
+	});
+
+	describe('ImmersiveChapterStatusView (chapter-only mode)', () => {
+		const createImmersiveView = (app: import('obsidian').App, plugin: WritingStatusViewPlugin) => {
+			if (typeof (globalThis.window as unknown as { setTimeout?: unknown })?.setTimeout !== 'function') {
+				Object.assign(globalThis.window, {
+					setTimeout: globalThis.setTimeout.bind(globalThis),
+					clearTimeout: globalThis.clearTimeout.bind(globalThis)
+				});
+			}
+			const leaf = new WorkspaceLeaf();
+			const immersiveView = new ImmersiveChapterStatusView(leaf as unknown as import('obsidian').WorkspaceLeaf, plugin);
+			const rootEl = new MockElement('view-container');
+			const headerEl = new MockElement('view-header');
+			const contentEl = new MockElement('view-content');
+			const origCreateDiv = contentEl.createDiv.bind(contentEl);
+			contentEl.createDiv = (...args: Parameters<MockElement['createDiv']>) => {
+				const el = origCreateDiv(...args);
+				el.hide = function () { (this as unknown as { hidden: boolean }).hidden = true; return this; };
+				el.show = function () { (this as unknown as { hidden: boolean }).hidden = false; return this; };
+				return el;
+			};
+			rootEl.children = [headerEl, contentEl];
+			Object.assign(immersiveView, { app, containerEl: rootEl });
+			(immersiveView as unknown as { registerDataEvents(): void }).registerDataEvents();
+			return immersiveView;
+		};
+
+		it('renders only the shared chapter status card and skips stats/tasks/timer/chart work', async () => {
+			const novelA = Object.assign(new TFolder(), { name: '作品A', path: '作品A' });
+			const infoFileA = Object.assign(new TFile('作品信息.md', '作品A/作品信息.md'), { parent: novelA });
+			const chapter1 = Object.assign(new TFile('第1章.md', '作品A/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+
+			const env = createTestEnvironment([novelA, infoFileA, chapter1], { disableSynthesizedNovelInfo: true });
+			const mainLeaf = {
+				view: {
+					getViewType: () => 'markdown',
+					file: chapter1
+				}
+			} as unknown as import('obsidian').WorkspaceLeaf;
+
+			const immersivePlugin: WritingStatusViewPlugin = {
+				...mockPlugin,
+				immersiveModeManager: {
+					isMobileDataIsolationActive: () => false,
+					getDataScopedMainFile: () => null,
+					getMainEditorLeaf: vi.fn(() => mainLeaf)
+				}
+			};
+
+			const immersiveView = createImmersiveView(env.app, immersivePlugin);
+
+			expect(immersiveView.getViewType()).toBe(VIEW_TYPES.IMMERSIVE_CHAPTER_STATUS);
+			expect(immersiveView.getDisplayText()).toBe(t('view.immersive-chapter-status'));
+			expect(immersiveView.getIcon()).toBe('file-check');
+
+			await immersiveView.onOpen();
+			await new Promise(resolve => setTimeout(resolve, 0));
+
+			const container = immersiveView.containerEl.children[1] as unknown as MockElement;
+			const cards = container.children.filter(c => c.className?.includes('wn-status-card'));
+			expect(cards).toHaveLength(1);
+			expect(immersiveView.workNameEl).toBeUndefined();
+			expect(immersiveView.miniChartEl).toBeUndefined();
+
+			expect(immersivePlugin.statisticsManager.getCoreStats).not.toHaveBeenCalled();
+			expect(mockTaskManager.reconcileTasks).not.toHaveBeenCalled();
+			expect(mockTaskManager.loadEntries).not.toHaveBeenCalled();
+
+			immersiveView.updateTimer();
+			immersiveView.renderMiniChart(true);
+			expect(immersivePlugin.statisticsManager.getSessionSpeed).not.toHaveBeenCalled();
+
+			await immersiveView.onClose();
+		});
+
+		it('always targets main editor chapter (including valid unmarked chapters) and ignores active reference or fallback', async () => {
+			const novelA = Object.assign(new TFolder(), { name: '作品A', path: '作品A' });
+			const infoFileA = Object.assign(new TFile('作品信息.md', '作品A/作品信息.md'), { parent: novelA });
+			const mainChapter = Object.assign(new TFile('第1章.md', '作品A/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+			const refFile = Object.assign(new TFile('设定集.md', '作品B/设定集.md'), {
+				basename: '设定集',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: Object.assign(new TFolder(), { name: '作品B', path: '作品B' })
+			});
+			const unmarkedFolder = Object.assign(new TFolder(), { name: '随笔', path: '随笔' });
+			const unmarkedChapter = Object.assign(new TFile('第2章.md', '随笔/第2章.md'), {
+				basename: '第2章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: unmarkedFolder
+			});
+
+			const env = createTestEnvironment([novelA, infoFileA, mainChapter, refFile, unmarkedFolder, unmarkedChapter], { disableSynthesizedNovelInfo: true });
+			const frontmatterByPath: Record<string, Record<string, unknown>> = {
+				[mainChapter.path]: { status: 'draft', synopsis: '主章简介' },
+				[refFile.path]: { status: 'completed', synopsis: '参考文档简介' }
+			};
+			vi.mocked(env.app.metadataCache.getFileCache).mockImplementation((file: import('obsidian').TFile) => ({
+				frontmatter: frontmatterByPath[file.path] ?? {}
+			}));
+
+			let currentMainFile: import('obsidian').TFile | null = mainChapter as unknown as import('obsidian').TFile;
+			let currentMainLeaf: import('obsidian').WorkspaceLeaf | null = {
+				view: { getViewType: () => 'markdown', file: currentMainFile }
+			} as unknown as import('obsidian').WorkspaceLeaf;
+
+			const immersivePlugin: WritingStatusViewPlugin = {
+				...mockPlugin,
+				immersiveModeManager: {
+					isMobileDataIsolationActive: () => false,
+					getDataScopedMainFile: () => null,
+					getMainEditorLeaf: vi.fn(() => currentMainLeaf)
+				}
+			};
+
+			const immersiveView = createImmersiveView(env.app, immersivePlugin);
+			await immersiveView.onOpen();
+
+			// Focus is on reference file or auxiliary panel, NOT main chapter
+			env.setActiveMarkdown(refFile);
+			await immersiveView.updateData(true);
+			expect(immersiveView.chapterStatusCardEl.hidden).toBe(false);
+			expect(immersiveView.chapterTitleEl.textContent).toBe('第1章');
+			expect(immersiveView.chapterSubInfoEl.children[0]?.textContent).toBe('主章简介');
+
+			// Focus moves to auxiliary panel (no active markdown), still follows main
+			env.setActiveSidebar(VIEW_TYPES.IMMERSIVE_CHAPTER_STATUS);
+			await immersiveView.updateData(true);
+			expect(immersiveView.chapterTitleEl.textContent).toBe('第1章');
+
+			// Switch main to valid unmarked chapter
+			currentMainFile = unmarkedChapter as unknown as import('obsidian').TFile;
+			currentMainLeaf = {
+				view: { getViewType: () => 'markdown', file: currentMainFile }
+			} as unknown as import('obsidian').WorkspaceLeaf;
+			await immersiveView.updateData(true);
+			expect(immersiveView.chapterStatusCardEl.hidden).toBe(false);
+			expect(immersiveView.chapterTitleEl.textContent).toBe('第2章');
+
+			// No valid main chapter -> hides card even if reference file is active
+			currentMainFile = null;
+			currentMainLeaf = null;
+			env.setActiveMarkdown(refFile);
+			await immersiveView.updateData(true);
+			expect(immersiveView.chapterStatusCardEl.hidden).toBe(true);
+
+			await immersiveView.onClose();
+		});
+
+		it('refreshes on metadata/vault changes without workNameEl, mutates status via writingJourneyService, and suppresses stale async reads or closed timers', async () => {
+			const novelA = Object.assign(new TFolder(), { name: '作品A', path: '作品A' });
+			const infoFileA = Object.assign(new TFile('作品信息.md', '作品A/作品信息.md'), { parent: novelA });
+			const chapter1 = Object.assign(new TFile('第1章.md', '作品A/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+			const chapter2 = Object.assign(new TFile('第2章.md', '作品A/第2章.md'), {
+				basename: '第2章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+			const timelineFile = Object.assign(new TFile('时间线.md', '作品A/时间线.md'), {
+				basename: '时间线',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+
+			const env = createTestEnvironment([novelA, infoFileA, chapter1, chapter2, timelineFile], { disableSynthesizedNovelInfo: true });
+			const frontmatterByPath: Record<string, Record<string, unknown>> = {
+				[chapter1.path]: { status: 'draft', synopsis: '初始简介' }
+			};
+			vi.mocked(env.app.metadataCache.getFileCache).mockImplementation((file: import('obsidian').TFile) => ({
+				frontmatter: frontmatterByPath[file.path] ?? {}
+			}));
+
+			let currentMainFile: import('obsidian').TFile = chapter1 as unknown as import('obsidian').TFile;
+			const changeChapterStatus = vi.fn().mockResolvedValue({ success: true, changed: true });
+
+			const immersivePlugin: WritingStatusViewPlugin = {
+				...mockPlugin,
+				timelineManager: {
+					findTimelineFile: vi.fn((folder: string) => folder === '作品A' ? (timelineFile as unknown as import('obsidian').TFile) : null),
+					parseEntries: vi.fn(() => []),
+					getTimelineNodesForChapter: vi.fn((file: import('obsidian').TFile) =>
+						file.path === chapter1.path
+							? [{ time: '2024-01-01', items: [{ description: '第1章事件', origin: '原文', chapter: '[[第1章]]' }], entry: { time: 'Day 1', description: '', chapter: '', rawBlock: '' } }]
+							: []
+					)
+				},
+				writingJourneyService: { changeChapterStatus },
+				immersiveModeManager: {
+					isMobileDataIsolationActive: () => false,
+					getDataScopedMainFile: () => null,
+					getMainEditorLeaf: vi.fn(() => ({ view: { getViewType: () => 'markdown', file: currentMainFile } }) as unknown as import('obsidian').WorkspaceLeaf)
+				}
+			};
+
+			const immersiveView = createImmersiveView(env.app, immersivePlugin);
+			await immersiveView.onOpen();
+			await immersiveView.setState({}, { history: false });
+
+			// Status badge uses writingJourneyService.changeChapterStatus
+			const menuItems: Array<{ setTitle: (t: string) => unknown; setChecked: (c: boolean) => unknown; onClick: (cb: () => Promise<void>) => unknown }> = [];
+			const addItemSpy = vi.spyOn(Menu.prototype, 'addItem').mockImplementation((cb) => {
+				const item = {
+					setTitle: vi.fn().mockReturnThis(),
+					setChecked: vi.fn().mockReturnThis(),
+					onClick: vi.fn((handler: () => Promise<void>) => {
+						menuItems.push({ ...item, onClick: handler } as never);
+						return item;
+					})
+				};
+				cb(item as never);
+				return Menu.prototype;
+			});
+
+			(immersiveView.chapterStatusBadgeEl as unknown as MockElement).dispatchEvent('click', { stopPropagation: vi.fn(), clientX: 10 });
+			expect(menuItems.length).toBeGreaterThan(1);
+			await (menuItems[1].onClick as unknown as () => Promise<void>)();
+			expect(changeChapterStatus).toHaveBeenCalledWith(expect.objectContaining({
+				file: chapter1,
+				bookPath: '作品A'
+			}));
+			addItemSpy.mockRestore();
+
+			// Metadata change refreshes without workNameEl
+			frontmatterByPath[chapter1.path] = { status: 'completed', synopsis: '更新简介' };
+			chapter1.stat.mtime = 2000;
+			env.triggerMetadataEvent?.('changed', chapter1 as unknown as import('obsidian').TFile);
+			await new Promise(resolve => setTimeout(resolve, 150));
+			expect(immersiveView.chapterSubInfoEl.children[0]?.textContent).toBe('更新简介');
+
+			// Async stale read suppression when switching main chapter
+			timelineFile.stat.mtime = 3000;
+			let readCount = 0;
+			const delayed = env.setDelayedCachedRead((file) => {
+				readCount++;
+				return readCount === 1 && file.path === timelineFile.path;
+			});
+			const p1 = immersiveView.updateData(true);
+			await vi.waitFor(() => expect(env.app.vault.cachedRead).toHaveBeenCalledWith(timelineFile));
+			currentMainFile = chapter2 as unknown as import('obsidian').TFile;
+			await immersiveView.updateData(true);
+			delayed.resolve('## 2024-01-01\n- 第1章事件 [[第1章]]');
+			await p1;
+			expect(immersiveView.chapterTitleEl.textContent).toBe('第2章');
+
+			// Close cancels pending debounce timer
+			void immersiveView.updateData(false);
+			await immersiveView.onClose();
+			expect((immersiveView as unknown as { updateDebounceTimer: number | null }).updateDebounceTimer).toBeNull();
+		});
+
+		it('uses single setTooltip (no HTML title), preserves accessible name, and opens menu via showAtPosition with ownerDocument on Enter/Space', async () => {
+			const novelA = Object.assign(new TFolder(), { name: '作品A', path: '作品A' });
+			const infoFileA = Object.assign(new TFile('作品信息.md', '作品A/作品信息.md'), { parent: novelA });
+			const chapter1 = Object.assign(new TFile('第1章.md', '作品A/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+
+			const env = createTestEnvironment([novelA, infoFileA, chapter1], { disableSynthesizedNovelInfo: true });
+			vi.mocked(env.app.metadataCache.getFileCache).mockImplementation((file: import('obsidian').TFile) => ({
+				frontmatter: file.path === chapter1.path ? { status: 'draft' } : {}
+			}));
+
+			const changeChapterStatus = vi.fn().mockResolvedValue({ success: true, changed: true });
+			const mainLeaf = {
+				view: { getViewType: () => 'markdown', file: chapter1 }
+			} as unknown as import('obsidian').WorkspaceLeaf;
+
+			const immersivePlugin: WritingStatusViewPlugin = {
+				...mockPlugin,
+				writingJourneyService: { changeChapterStatus },
+				immersiveModeManager: {
+					isMobileDataIsolationActive: () => false,
+					getDataScopedMainFile: () => null,
+					getMainEditorLeaf: vi.fn(() => mainLeaf)
+				}
+			};
+
+			const immersiveView = createImmersiveView(env.app, immersivePlugin);
+			await immersiveView.onOpen();
+			await immersiveView.updateData(true);
+
+			const badge = immersiveView.chapterStatusBadgeEl as unknown as MockElement & {
+				title?: string;
+				getBoundingClientRect?: () => { left: number; bottom: number };
+				ownerDocument?: Document;
+			};
+
+			// Single tooltip mechanism: no HTML title, accessible role/tabindex/aria-label preserved
+			expect(badge.title).toBeUndefined();
+			expect(badge.getAttribute('title')).toBeNull();
+			expect(badge.getAttribute('role')).toBe('button');
+			expect(badge.getAttribute('tabindex')).toBe('0');
+			const ariaLabel = badge.getAttribute('aria-label');
+			expect(ariaLabel).toContain(t('corkboard.click-to-change-status'));
+			expect(ariaLabel).toContain('草稿');
+
+			const fakeDoc = { nodeType: 9 } as unknown as Document;
+			badge.ownerDocument = fakeDoc;
+			badge.getBoundingClientRect = () => ({ left: 120, bottom: 240 });
+
+			const menuItems: Array<{ onClick: () => Promise<void> }> = [];
+			const addItemSpy = vi.spyOn(Menu.prototype, 'addItem').mockImplementation((cb) => {
+				const item = {
+					setTitle: vi.fn().mockReturnThis(),
+					setChecked: vi.fn().mockReturnThis(),
+					onClick: vi.fn((handler: () => Promise<void>) => {
+						menuItems.push({ onClick: handler });
+						return item;
+					})
+				};
+				cb(item as never);
+				return Menu.prototype;
+			});
+			const showAtPosSpy = vi.spyOn(Menu.prototype, 'showAtPosition');
+			const showAtMouseSpy = vi.spyOn(Menu.prototype, 'showAtMouseEvent');
+
+			// Enter opens menu at badge position with ownerDocument
+			const enterPrevent = vi.fn();
+			const enterStop = vi.fn();
+			badge.dispatchEvent('keydown', { key: 'Enter', preventDefault: enterPrevent, stopPropagation: enterStop });
+			expect(enterPrevent).toHaveBeenCalledOnce();
+			expect(enterStop).toHaveBeenCalledOnce();
+			expect(showAtPosSpy).toHaveBeenCalledWith({ x: 120, y: 240 }, fakeDoc);
+			expect(showAtMouseSpy).not.toHaveBeenCalled();
+
+			// Selecting menu item mutates current chapter status
+			await menuItems[1].onClick();
+			expect(changeChapterStatus).toHaveBeenCalledWith(expect.objectContaining({
+				file: chapter1,
+				bookPath: '作品A'
+			}));
+
+			// Space also opens menu via showAtPosition
+			showAtPosSpy.mockClear();
+			const spacePrevent = vi.fn();
+			const spaceStop = vi.fn();
+			badge.dispatchEvent('keydown', { key: ' ', preventDefault: spacePrevent, stopPropagation: spaceStop });
+			expect(spacePrevent).toHaveBeenCalledOnce();
+			expect(spaceStop).toHaveBeenCalledOnce();
+			expect(showAtPosSpy).toHaveBeenCalledWith({ x: 120, y: 240 }, fakeDoc);
+
+			// Pointer click still uses showAtMouseEvent
+			const mouseEvt = { stopPropagation: vi.fn(), clientX: 50, clientY: 60 };
+			badge.dispatchEvent('click', mouseEvt);
+			expect(showAtMouseSpy).toHaveBeenCalledWith(mouseEvt);
+
+			addItemSpy.mockRestore();
+			showAtPosSpy.mockRestore();
+			showAtMouseSpy.mockRestore();
+			await immersiveView.onClose();
+		});
+
+		it('hides chapter card and shows empty state when mainLeaf is null or non-markdown even if saved/reference files exist', async () => {
+			const novelA = Object.assign(new TFolder(), { name: '作品A', path: '作品A' });
+			const infoFileA = Object.assign(new TFile('作品信息.md', '作品A/作品信息.md'), { parent: novelA });
+			const savedChapter = Object.assign(new TFile('第1章.md', '作品A/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+			const refFile = Object.assign(new TFile('设定.md', '作品A/设定.md'), {
+				basename: '设定',
+				extension: 'md',
+				stat: { mtime: 1000 },
+				parent: novelA
+			});
+
+			const env = createTestEnvironment([novelA, infoFileA, savedChapter, refFile], { disableSynthesizedNovelInfo: true });
+			env.setActiveMarkdown(refFile);
+
+			let currentMainLeaf: import('obsidian').WorkspaceLeaf | null = null;
+			const immersivePlugin: WritingStatusViewPlugin = {
+				...mockPlugin,
+				immersiveModeManager: {
+					isMobileDataIsolationActive: () => false,
+					getDataScopedMainFile: () => null,
+					getMainEditorLeaf: vi.fn(() => currentMainLeaf),
+					// Simulate stale savedActiveFile returned by manager if anyone wrongly called getMainEditorFile
+					getMainEditorFile: vi.fn(() => savedChapter as unknown as import('obsidian').TFile)
+				} as unknown as WritingStatusViewPlugin['immersiveModeManager']
+			};
+
+			const immersiveView = createImmersiveView(env.app, immersivePlugin);
+			await immersiveView.onOpen();
+			await immersiveView.updateData(true);
+
+			// mainLeaf === null -> must hide card and show empty state, never fall back to getMainEditorFile or active reference
+			expect(immersiveView.chapterStatusCardEl.hidden).toBe(true);
+			expect((immersiveView as unknown as { chapterEmptyStateEl: MockElement & { hidden: boolean } }).chapterEmptyStateEl.hidden).toBe(false);
+
+			// Non-markdown mainLeaf -> must also hide card and show empty state
+			currentMainLeaf = {
+				view: { getViewType: () => 'canvas', file: savedChapter }
+			} as unknown as import('obsidian').WorkspaceLeaf;
+			await immersiveView.updateData(true);
+			expect(immersiveView.chapterStatusCardEl.hidden).toBe(true);
+			expect((immersiveView as unknown as { chapterEmptyStateEl: MockElement & { hidden: boolean } }).chapterEmptyStateEl.hidden).toBe(false);
+
+			await immersiveView.onClose();
+		});
+
+		it('reuses chapter association across chapter mtime and metadata updates while invalidating on source, replacement, character cache, or error', async () => {
+			const novelA = Object.assign(new TFolder(), { name: '作品A', path: '作品A' });
+			const infoFileA = Object.assign(new TFile('作品信息.md', '作品A/作品信息.md'), { parent: novelA });
+			const fFile = Object.assign(new TFile('伏笔.md', '作品A/伏笔.md'), {
+				basename: '伏笔',
+				extension: 'md',
+				stat: { mtime: 100, size: 50 },
+				parent: novelA
+			});
+			const tlFile = Object.assign(new TFile('时间线.md', '作品A/时间线.md'), {
+				basename: '时间线',
+				extension: 'md',
+				stat: { mtime: 100, size: 50 },
+				parent: novelA
+			});
+			let chapter = Object.assign(new TFile('第1章.md', '作品A/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1000, size: 100 },
+				parent: novelA,
+				frontmatter: { status: 'writing', synopsis: '初始摘要', lore: ['角色甲'] }
+			});
+
+			const env = createTestEnvironment([novelA, infoFileA, fFile, tlFile, chapter], { disableSynthesizedNovelInfo: true });
+			const mainLeaf = { view: { getViewType: () => 'markdown', file: chapter } } as unknown as import('obsidian').WorkspaceLeaf;
+
+			const cachedReadSpy = env.app.vault.cachedRead as ReturnType<typeof vi.fn>;
+			cachedReadSpy.mockImplementation(async (f: TFile) => {
+				if (f.path === fFile.path) return 'fs-content';
+				if (f.path === tlFile.path) return 'tl-content';
+				return '';
+			});
+
+			const parseForeshadowing = vi.fn((): ParsedForeshadowingEntry[] => [{
+				sourceFile: '第1章',
+				createdAt: 'Day 1',
+				description: '伏笔A',
+				status: ForeshadowingStatus.Pending,
+				tags: [],
+				contents: [{ source: '第1章', time: 'Day 1', text: '原文A' }],
+				rawBlock: ''
+			}]);
+			const parseTimeline = vi.fn(() => [{ time: 'Day 1', type: '事件', description: '事件A', chapter: '第1章', rawBlock: '', items: [{ description: '事件A', chapter: '第1章', origin: '原文TL' }] }]);
+			const getTimelineNodesForChapter = vi.fn(() => [{
+				time: 'Day 1',
+				type: '事件',
+				entry: { time: 'Day 1', type: '事件', description: '事件A', chapter: '第1章', rawBlock: '' },
+				items: [{ description: '事件A', chapter: '第1章', origin: '原文TL' }]
+			}]);
+			const createRefIndexSpy = vi.spyOn(ChapterSorter, 'createReferenceIndex');
+
+			let charCacheVersion = 1;
+			const immersivePlugin: WritingStatusViewPlugin = {
+				...mockPlugin,
+				getVaultMarkdownFiles: vi.fn(() => [chapter]),
+				getTrackedMarkdownFiles: vi.fn(() => [chapter]),
+				foreshadowingManager: {
+					findForeshadowingFile: vi.fn(() => fFile as unknown as import('obsidian').TFile),
+					parseEntries: parseForeshadowing
+				} as unknown as WritingStatusViewPlugin['foreshadowingManager'],
+				timelineManager: {
+					findTimelineFile: vi.fn(() => tlFile as unknown as import('obsidian').TFile),
+					parseEntries: parseTimeline,
+					getTimelineNodesForChapter
+				} as unknown as WritingStatusViewPlugin['timelineManager'],
+				characterManager: {
+					...mockPlugin.characterManager,
+					get cacheVersion() { return charCacheVersion; }
+				} as unknown as WritingStatusViewPlugin['characterManager'],
+				immersiveModeManager: {
+					isMobileDataIsolationActive: () => false,
+					getDataScopedMainFile: () => null,
+					getMainEditorLeaf: vi.fn(() => mainLeaf),
+					getMainEditorFile: vi.fn(() => chapter as unknown as import('obsidian').TFile)
+				} as unknown as WritingStatusViewPlugin['immersiveModeManager']
+			};
+
+			const immersiveView = createImmersiveView(env.app, immersivePlugin);
+			await immersiveView.onOpen();
+			await immersiveView.updateData(true);
+			cachedReadSpy.mockClear();
+			parseForeshadowing.mockClear();
+			parseTimeline.mockClear();
+			createRefIndexSpy.mockClear();
+
+			// 20 chapter-only updates changing chapter mtime while sources remain fixed
+			for (let i = 0; i < 20; i++) {
+				chapter.stat.mtime = 1001 + i;
+				await immersiveView.updateData(true);
+			}
+
+			expect(cachedReadSpy).toHaveBeenCalledTimes(0);
+			expect(parseForeshadowing).toHaveBeenCalledTimes(0);
+			expect(parseTimeline).toHaveBeenCalledTimes(0);
+			expect(createRefIndexSpy).toHaveBeenCalledTimes(0);
+
+			// Status / synopsis / lore frontmatter updates refresh UI without re-reading or re-parsing sources
+			(chapter as unknown as { frontmatter: Record<string, unknown> }).frontmatter = {
+				status: 'completed',
+				synopsis: '更新摘要',
+				lore: ['角色乙']
+			};
+			await immersiveView.updateData(true);
+
+			expect(cachedReadSpy).toHaveBeenCalledTimes(0);
+			expect(parseForeshadowing).toHaveBeenCalledTimes(0);
+			expect(parseTimeline).toHaveBeenCalledTimes(0);
+			expect(createRefIndexSpy).toHaveBeenCalledTimes(0);
+			expect((immersiveView.chapterStatusCardEl as unknown as MockElement).querySelector('.wn-chapter-synopsis-text')?.textContent).toBe('更新摘要');
+			expect((immersiveView.chapterStatusCardEl as unknown as MockElement).querySelector('.wn-badge-lore')?.textContent).toBe('角色乙');
+
+			// Alias changes can redirect chapter references without modifying either source file.
+			Object.assign((chapter as unknown as { frontmatter: Record<string, unknown> }).frontmatter, { aliases: ['Alternate chapter'] });
+			await immersiveView.updateData(true);
+			expect(cachedReadSpy).toHaveBeenCalledTimes(2);
+			const sibling = Object.assign(new TFile('第2章.md', '作品A/第2章.md'), { parent: novelA, extension: 'md' });
+			env.vaultFiles.set(sibling.path, sibling);
+			env.triggerMetadataEvent?.('changed', sibling);
+			await immersiveView.updateData(true);
+			expect(cachedReadSpy).toHaveBeenCalledTimes(4);
+			cachedReadSpy.mockClear();
+			parseForeshadowing.mockClear();
+			parseTimeline.mockClear();
+
+			// Source mtime change invalidates and re-reads only when source changes
+			fFile.stat.mtime = 200;
+			await immersiveView.updateData(true);
+			expect(cachedReadSpy).toHaveBeenCalledTimes(2);
+			expect(parseForeshadowing).toHaveBeenCalledTimes(1);
+
+			// characterManager cacheVersion change invalidates timeline/association
+			charCacheVersion = 2;
+			await immersiveView.updateData(true);
+			expect(cachedReadSpy).toHaveBeenCalledTimes(4);
+
+			// Same-path chapter file replacement invalidates association
+			const replacementChapter = Object.assign(new TFile('第1章.md', '作品A/第1章.md'), {
+				basename: '第1章',
+				extension: 'md',
+				stat: { mtime: 1020, size: 100 },
+				parent: novelA,
+				frontmatter: { status: 'completed', synopsis: '更新摘要', lore: ['角色乙'] }
+			});
+			chapter = replacementChapter;
+			env.vaultFiles.set(replacementChapter.path, replacementChapter);
+			(mainLeaf.view as unknown as { file: TFile }).file = replacementChapter;
+			await immersiveView.updateData(true);
+			expect(cachedReadSpy).toHaveBeenCalledTimes(6);
+
+			// Read error must NOT cache failed association, allowing retry
+			fFile.stat.mtime = 300;
+			cachedReadSpy.mockRejectedValueOnce(new Error('transient read error'));
+			await immersiveView.updateData(true);
+			expect(cachedReadSpy).toHaveBeenCalledTimes(8);
+			await immersiveView.updateData(true);
+			expect(cachedReadSpy).toHaveBeenCalledTimes(10);
+
+			createRefIndexSpy.mockRestore();
+			await immersiveView.onClose();
+		});
 	});
 });

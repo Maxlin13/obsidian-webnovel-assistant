@@ -1,3 +1,275 @@
+## 🚀 v4.2.0
+
+### 新增功能
+
+#### 时间轴待排事件
+
+时间轴工作台新增「待排事件」，用于记录尚未安排的情节。
+
+- 待排区支持记录事件、添加空白卡片和标记重要事件。事件卡片可在待排区与时间线之间双向拖动。
+- 时间线支持建立「时间待定」节点，并在原节点补填时间。
+- 时间线节点支持长按圆点后整体拖动，节点内的事件随之移动。
+- 待排事件和未关联章节支持独立滚动。平板时间轴侧栏随工作区宽度调整。
+- 手机和平板可收起和展开时间轴侧栏，为主时间线腾出空间。
+
+### 功能优化
+
+- **移动端沉浸模式**在支持的手机和平板上隐藏系统状态栏，退出时恢复，并为底部手势保留空间。顶栏支持左侧摄像头挖孔避让，沉浸便签的工具栏保持可见。
+- **移动端写作统计**开放全部九项统计，沉浸顶栏与普通编辑的统计悬浮窗共用显示选项。可用空间不足时，统计项自动换行，单项数值保持单行。悬浮窗开关与专注判定阈值集中在「沉浸模式」设置中。
+- **桌面沉浸顶栏**新增原稿模式快捷开关，支持独立设置该开关的显隐。
+- **正文中的时间线与伏笔悬浮卡**支持为对应记录设置或取消星标。
+- **工作台**将设定表格与卡片视图的筛选项统一放在搜索框下方，筛选控件与时间轴保持一致。横向列表支持鼠标滚轮与触屏滑动，平板导航布局更紧凑。
+- **创作主页**为未分配系列的存稿、暂停和完结作品显示「无归属」角标。
+- **性能与资源占用**方面，减少启动时重复的字数统计与设定读取，降低工作台全文搜索的内存占用，并减少设定图谱和移动统计悬浮窗的重复更新。
+
+### Bug 修复
+
+- 修复快速编辑设定时无法从下拉列表选择已有类型的问题。
+- 修复编辑关系时工作台图谱与独立设定图谱的节点跳动问题。
+- 修复关闭打字机滚动时，点击沉浸原稿的邻章正文切章后视口偏离点击位置的问题。
+- 修复手机端未关联章节卡片的星标与状态徽章重叠，以及窄屏设定看板的搜索框换行问题。
+- 修复停用或重载插件后，未完成的目录字数重建仍继续写入统计的问题。
+- 修复创作主页在加载过程中关闭时可能遗留界面资源的问题。
+
+### English Changelog
+
+#### New Features
+
+##### Pending Events in the Workbench Timeline
+
+Pending Events provides a place to keep plot points before scheduling them on the timeline.
+
+- Pending Events supports event descriptions, blank cards, and stars for important events. Event cards can be dragged between Pending Events and the timeline in either direction.
+- The timeline supports **Time TBD** nodes whose times can be filled in later.
+- Press-and-hold dragging from a node's dot reorders the entire node and its events.
+- Pending Events and Unassociated Chapters scroll independently. On tablets, the timeline sidebar adjusts to the workspace width.
+- On phones and tablets, the timeline sidebar can be collapsed and expanded to give the main timeline more room.
+
+#### Improvements
+
+- **Mobile immersive mode** hides the system status bar on supported phones and tablets, restores it on exit, and leaves room for bottom gestures. The top bar supports left-side camera cutout clearance, and the notes toolbar stays visible.
+- **Mobile writing statistics** now include nine selectable items. The immersive top bar and the floating stats widget in regular editing share the same display options. Both displays wrap stats to fit while keeping each value on one line. The floating widget toggle and focus threshold are grouped in Immersive Mode settings.
+- **The desktop immersive top bar** adds a manuscript mode toggle with its own visibility setting.
+- **Timeline and foreshadowing hover cards** in chapter text support marking or unmarking the linked entry as important.
+- **The Workbench** places the same filters below the search box in the lore table and card views, with controls consistent with the timeline. Horizontal lists support mouse-wheel scrolling and touch swipes, and tablet navigation takes up less space.
+- **The creation homepage** shows an **Unassigned** badge on drafting, paused, and completed works without a series.
+- **Performance improvements** reduce repeated word counting and lore reads at startup, memory use during Workbench full-text searches, and redundant updates to lore graphs and the mobile stats widget.
+
+#### Bug Fixes
+
+- Fixed existing lore types being unavailable in the quick-edit dropdown.
+- Fixed nodes jumping when editing relationships in the Workbench and standalone lore graphs.
+- Fixed the viewport shifting away from the clicked passage after switching chapters in immersive manuscript mode with typewriter scrolling disabled.
+- Fixed stars overlapping status badges on cards in Unassociated Chapters on phones and the lore board search box wrapping in narrow views.
+- Fixed an unfinished folder word count rebuild continuing to write statistics after the plugin was disabled or reloaded.
+- Fixed UI resources sometimes remaining active when the creation homepage was closed while loading.
+
+## 🚀 v4.1.0
+
+### 新增功能
+
+#### 沉浸原稿模式
+
+将同一作品的章节串联为连续滚动的长稿，方便在上下文中回看、定位和继续写作。
+
+- 当前章保留 Obsidian 原生编辑体验，相邻章节按需显示预览。
+- 点击章节标题或正文即可跳转到对应位置；支持拖动滚动条快速阅览、快捷新建并切换下一章。
+- 支持打字机滚动，按作品记忆编辑光标与浏览位置；切换章节时自动保存，重新进入时可恢复上次位置。
+
+#### 移动端沉浸模式
+
+为手机和平板提供精简的沉浸写作布局，将正文、选章和辅助资料集中在同一界面。
+
+- **精简界面**：顶栏显示作品名、字数进度、专注时间和本场时速，随宽度缩小字体并保持单行；窄屏正文保留原生双侧边距，普通编辑与原稿模式一致。
+- **快捷操作**：左侧章节目录可隐藏，退出按钮旁的快捷设置可开启／关闭打字机滚动、调整位置与透明度，以及切换原稿模式。
+- **灵活辅助窗**：可在设置中启用，窗内快捷选择组件，支持拖动、调整大小和锁定；最小化后仅保留可拖动的展开图标。平板还可将辅助窗贴靠右侧，拖动边界调宽，主编辑区自动让位。
+- **专注写作**：进入时自动开始专注计时，退出时停止；支持在设置中开启番茄钟休息提醒并调整间隔。
+- **独立参考资料**：参考文档仅通过搜索选择，不影响主章节上下文和写作统计。
+
+### 功能优化
+
+- **通知控制**：通用设置新增通知开关，本插件的通知条默认关闭，可按需开启，保留番茄钟提醒及确认弹窗，不影响其他插件。
+- **沉浸章节状态面板**：可添加到上、下、左、右辅助区域，跟随主写作章节查看状态、摘要、伏笔、时间线及设定，并直接修改章节状态。
+- **单日写作详情**：点击热力图或按日柱状图，查看当日活跃时段、写作时长、新增字数与时速，支持切换前后日期。
+- **排版调节**：支持分别调整段前距与段后距，设置页和快捷微调同步生效，沿用已有段间距配置。
+- **创作主页**：存稿、暂停与完结作品卡片统一显示系列、字数、类型和简介，系列角标位于作品名下方并左对齐。
+- **界面样式**：统一卡片、按钮与悬浮提示样式，优化文字对齐及编辑入口，减少与主题和其他插件的样式干扰。
+- **悬浮卡片**：设定图谱支持悬停节点查看设定卡片，工作台与独立图谱共用设定悬浮开关；伏笔、时间线与设定卡片统一等待 1 秒，减少快速划过时误触。
+- **移动端写作统计**：手机和平板的专注计时默认可用，无需单独启用，保留悬浮窗的开始／暂停操作及闲置判定时长设置；实时状态面板支持查看专注统计，并可在“今日状态”旁开始／暂停计时，计时悬浮窗显示本场时速。
+- **章节合并预览**：提升大量章节的加载与滚动性能，移动端支持搜索、范围和按卷选章。
+- **章节快照回放**：暂停后可导出完整原文，或确认并备份后恢复所选版本。
+- **性能与资源占用**：减少章节状态和关联原文的重复计算，降低原稿连续浏览的内存占用，优化按范围搜索。
+
+### Bug 修复
+
+- **沉浸模式番茄钟**：到时自动暂停专注计时，点击“开启下一轮”后继续累计，休息期间不计时。
+- **设定图谱**：修复工作台图谱不遵循「自动关联提及」开关的问题。
+- **字数缓存**：修复重建缓存期间，旧读取结果覆盖较新字数的问题。
+- **实时校对**：修复取消悬停后，未显示的校对浮层仍持续进行后台检查的问题；修复修改工作区后，补全缺失词典模板仍按旧工作区默认目录生成文件的问题。
+- **沉浸章节列表**：修复进入沉浸模式时，列表未滚动到当前章节的问题。
+
+### English Changelog
+
+#### New Features
+
+##### Immersive manuscript mode
+
+Read a work's chapters as one continuously scrolling manuscript, making it easier to review context, find a passage, and continue writing.
+
+- Keep the native Obsidian editing experience in the current chapter, with adjacent chapters previewed as needed.
+- Click a chapter title or passage to jump to that position. Browse with the scrollbar, or create and open the next chapter with a shortcut.
+- Use typewriter scrolling and remember the cursor and reading position per work. The current chapter is saved before switching, and returning restores your last position.
+
+##### Mobile immersive mode
+
+A compact writing layout for phones and tablets brings the editor, chapter navigation, and reference material into one view.
+
+- **Compact interface**: The top bar shows the work name, word progress, focus time, and session speed, scaling text down to stay on one line. Native side margins remain on narrow screens in both ordinary editing and manuscript mode.
+- **Quick controls**: Hide or show the chapter directory on the left. Quick settings beside the exit button toggle typewriter scrolling, adjust its position and opacity, and switch manuscript mode.
+- **Flexible auxiliary panel**: Enable it in settings, select components directly in the panel, and drag, resize, or lock it. Minimize it to a draggable restore icon. On tablets, dock it on the right and resize its boundary while the editor makes room.
+- **Focused writing**: Focus timing starts on entry and stops on exit. Enable Pomodoro break reminders and adjust their interval in settings.
+- **Independent reference material**: Select reference documents through search without changing the main chapter context or writing statistics.
+
+#### Improvements
+
+- **Notification controls**: This plugin’s notification messages are off by default and can be enabled in general settings while keeping Pomodoro reminders and confirmation dialogs, without affecting other plugins.
+- **Immersive chapter status panel**: Place the panel above, below, or beside the editor to follow the main writing chapter, view its status, synopsis, foreshadowing, timeline, and lore, and change its status directly.
+- **Daily writing details**: Click a heatmap or daily bar chart to view a day's active hours, writing time, added words, and writing speed, and navigate between dates.
+- **Typography controls**: Adjust spacing before and after paragraphs separately in settings and quick adjustments, preserving existing paragraph spacing preferences.
+- **Creation homepage**: Stockpiling, paused, and completed work cards consistently show series, word count, genre, and synopsis, with a series badge aligned below the title on the left.
+- **Interface styling**: Unify card, button, and tooltip styles, improve text alignment and editing controls, and reduce style conflicts with themes and other plugins.
+- **Hover cards**: Hover over lore graph nodes to preview lore cards in both the Workbench and standalone graph, using the existing lore hover setting. Foreshadowing, timeline, and lore cards share a one-second delay to reduce accidental previews.
+- **Mobile writing statistics**: Focus timing is always available on phones and tablets without a separate enable setting. The floating widget retains start/pause controls and session speed, idle-timeout settings remain available, and the Writing Status Panel shows focus statistics and lets you start or pause tracking beside Today's Status.
+- **Chapter merge preview**: Improve loading and scrolling for large chapter collections. On mobile, select chapters by search, range, or volume.
+- **Chapter snapshot replay**: While paused, export full text or restore the selected version after confirmation and backup.
+- **Performance and resource usage**: Reduce repeated chapter status and linked-text calculations, lower memory usage while browsing manuscripts, and improve scoped searches.
+
+#### Bug Fixes
+
+- **Immersive Pomodoro**: Focus tracking now pauses when a round ends and resumes when starting the next round, excluding rest time.
+- **Lore graphs**: Fixed the workbench graph ignoring the Auto-Link Mentions setting.
+- **Word count cache**: Fixed older reads overwriting newer word counts during a cache rebuild.
+- **Live proofreading**: Fixed hidden proofreading popovers continuing background checks after a hover was cancelled, and fixed regenerating missing dictionary templates still creating files in the previous workspace's default folder after switching workspaces.
+- **Immersive chapter list**: Fixed the list failing to scroll to the current chapter when entering immersive mode.
+
+## 🛠 v4.0.9
+
+### 新增功能
+
+- **设定速查**：悬浮卡片与设定看板卡片共用编辑弹窗，快速修改名称、类型、别名、正文与关系，正文按标题和冒号标签自动拆分为独立字段；悬浮展示开关开放至全平台。
+- **章节实时状态**：展示当前章节关联的时间节点及事件，有关联原文时可点击定位。
+- **时间轴看板**：竖向时间节点增加快捷编辑按钮，可在弹窗中编辑节点及其事件。
+- **关联原文速查**：编辑器支持为时间线与伏笔关联的原文添加底色高亮和悬浮展示；两项均默认关闭，可在各自的创作辅助设置中开启。与设定名重叠时，优先展示已开启的设定卡片。
+- **章节快照回放**：按时间顺序回放已加载的历史版本，支持播放与暂停、逐版切换、进度拖动和倍速调整；保持正文段落排版并跟随改动位置，手动选版可停留查看增删标记。
+
+### 功能优化
+
+- **脚注与注释统计**：现有脚注开关同时控制 %%…%% 注释；关闭时，字数统计与纯净复制一并排除行内及多行注释。
+
+### Bug 修复
+
+- **手机快照面板**：修复顶部关闭按钮被系统状态栏遮挡的问题，紧凑排列竖屏下的对比与回放控件，为正文留出更多空间。
+- **实时写作状态**：修复编辑作品内卷目录章节时，顶部显示卷名而非作品名的问题；作品总字数与目标进度同步使用作品范围。
+
+### English Changelog
+
+#### New Features
+
+- **Lore lookup**: Hover cards and lore board cards share an edit dialog for names, types, aliases, descriptions and relationships, with headings and colon labels automatically split into individual fields. Control hover cards with an all-platform switch.
+- **Live chapter status**: Show associated timeline nodes and events, with navigation to linked original text.
+- **Timeline board**: Quickly edit a vertical timeline node and its events in a dialog.
+- **Linked text lookup**: Optionally highlight timeline and foreshadowing quotes with a background color in the editor and preview their records in a popover. Both options are off by default and available in their respective creative assistance settings. Lore cards take priority over overlapping quotes when enabled.
+- **Chapter snapshot replay**: Replay loaded historical versions with play/pause, step navigation, seeking and adjustable speed. Preserve paragraph spacing, follow changed text, and inspect persistent diff highlights when selecting versions manually.
+
+#### Improvements
+
+- **Footnotes and comments**: The existing footnote toggle also controls %%…%% comments. When disabled, inline and multiline comments are excluded from word counts and clean text copies.
+
+#### Bug Fixes
+
+- **Phone snapshot panel**: Keep the close button clear of the system status bar and arrange comparison and replay controls more compactly in portrait mode, leaving more room for text.
+- **Live writing status**: Fix the header showing a volume folder name instead of the book name when editing a chapter inside a recognized book. Total word count and goal progress use the same book scope.
+
+## 🛠 v4.0.8
+
+### 功能优化
+
+- **沉浸模式顶部仪表盘**：可隐藏打字机滚动开关与快捷调整按钮，同时保留当前滚动设置。
+- **工作区专注计时**：专注计时仅在已配置工作区内的文档中保持打字活跃与闲置阈值判定。切换至工作区外的文档时即时计为摸鱼时长，且外部输入不计入专注活动；返回工作区后恢复原有活跃判定，无文档面板沿用最近文档作用域。未配置工作区时默认作用于整库。
+
+### Bug 修复
+
+- **实时写作状态**：修复无作品信息等标记的目录中，符合统计条件的文档不显示章节字数的问题。面板顶部显示当前章节所在文件夹，工作台继续保留此前选择的作品。
+- **首行缩进**：修复文档在某些宽度下，段首长串字符换行时出现空白首行、正文顶格的问题。
+- **时间轴看板**：修复收起「未关联章节」面板或没有未关联章节时，主时间轴的滚动条被遮挡、无法拖动的问题。
+- **章节切分统计**：修复切分章节或返回原章继续编辑时，搬移的正文被误算为今日和本场删字的问题。
+
+### English Changelog
+
+#### Improvements
+
+- **Immersive dashboard**: Hide the typewriter scrolling toggle and quick adjustment button while keeping the current scrolling settings.
+- **Workspace-scoped focus timer**: Focus tracking and idle timeout checks are now restricted to documents within configured workspace folders. Active time outside configured workspace folders counts as idle time, and outside input does not refresh focus activity; returning inside restores the normal activity check, while panels without a file preserve the most recent document's scope. When no workspace folders are configured, the entire vault remains in scope.
+
+#### Bug Fixes
+
+- **Live writing status**: Fix chapter word counts being hidden for eligible documents in folders without novel markers. The panel shows the current chapter's containing folder while the workbench retains its previous work selection.
+- **First-line indentation**: Fix a blank first line and lost indentation when a long sequence of characters starts a paragraph at certain document widths.
+- **Timeline board**: Fix the main scrollbar being covered when the unlinked chapters panel is collapsed or empty.
+- **Chapter split statistics**: Fix moved text being counted as deleted in daily and session writing totals when splitting a chapter or resuming edits in the original chapter.
+
+## 🛠 v4.0.7
+
+### 新增功能
+
+- **工作台搜索**：回车添加可删除的关键词标签，直观组合多个条件；支持搜索章节状态，并保存最近关键词，点击即可复用。
+- **护眼模式**：支持分别设置浅色、深色主题的背景色，随主题自动切换，并可独立恢复默认颜色。
+
+### Bug 修复
+
+- **章节快照对比**：修复默认及部分主题下改动文字与高亮背景颜色接近、难以辨认的问题，保留新增下划线与删除线标记。
+
+### English Changelog
+
+#### New Features
+
+- **Workbench search**: Press Enter to add removable keyword tags and combine search conditions. Search chapter status and reuse saved recent keywords with a click.
+- **Eye care mode**: Set separate backgrounds for light and dark themes, switch colors automatically with the theme, and reset each color independently.
+
+#### Bug Fixes
+
+- **Chapter snapshot comparison**: Fix changed text blending into its highlight background with the default and some community themes, while preserving insertion underlines and deletion strikethroughs.
+
+## 🛠 v4.0.6
+
+### 新增功能
+
+- **本场时速**：实时状态面板的专注计时以四格展示总计耗时、本场时速、专注时长与摸鱼时长；时速按本场净增字数和总计耗时计算，直播叠加层及沉浸模式顶部栏可独立开启显示。
+
+### Bug 修复
+
+- **沉浸模式切换**：修复进出沉浸模式时编辑器焦点丢失、正文及后台标签页位置跳动的问题，改善与 Banner 页面及打字机模式的兼容性。
+- **首行缩进**：修复开启首行缩进后，在普通正文段首输入中文、选择候选词时续行整体右移的问题。
+- **界面样式隔离**：修复插件样式影响其他插件弹窗标题、拖拽状态和移动端拖拽元素的问题，并移除对原生字体变量的全局覆盖。
+- **词库标注窗口**：统一标题与其他面板的布局，修复部分主题下标题额外缩进的问题。
+
+感谢 @AshenAshes 对沉浸模式切换的贡献（[PR #52](https://github.com/HatanoChihiro/obsidian-webnovel-assistant/pull/52)）。
+
+### English Changelog
+
+#### New Features
+
+- **Session writing speed**: The live status panel shows total elapsed time, session speed, focus time, and idle time in four equal cells. Speed uses session net words divided by total elapsed time, with independent display toggles for the streaming overlay and immersive top bar.
+
+#### Bug Fixes
+
+- **Immersive mode transitions**: Fix lost editor focus and shifting document or background-tab positions when entering or leaving immersive mode, with improved compatibility for banner pages and typewriter mode.
+- **First-line indentation**: Fix wrapped lines shifting right during Chinese IME composition at the start of ordinary paragraphs when first-line indentation is enabled.
+- **Style isolation**: Fix plugin styles affecting other plugins' modal headings, drag states, and mobile draggable elements, and remove global overrides of native font variables.
+- **Dictionary annotation dialog**: Align its heading layout with other panels and fix extra title indentation under some themes.
+
+Thanks to @AshenAshes for the immersive transition contribution ([PR #52](https://github.com/HatanoChihiro/obsidian-webnovel-assistant/pull/52)).
+
 ## ✨ v4.0.5
 
 ### 新增功能

@@ -1,4 +1,5 @@
-import { TFile, Notice, type Plugin } from 'obsidian';
+import { configurePluginNotices, showPluginNotice } from '../services/PluginNoticeService';
+import { TFile, type Plugin } from 'obsidian';
 import type { WebNovelAssistantPlugin } from '../types/plugin';
 import type { ServiceRegistry } from './ServiceRegistry';
 import { DEFAULT_SETTINGS, PLATFORM_DELAYS } from '../constants';
@@ -28,6 +29,7 @@ import { FileEventManager } from '../services/FileEventManager';
 import { ForeshadowingManager } from '../services/ForeshadowingManager';
 import { TaskManager } from '../services/TaskManager';
 import { TimelineManager } from '../services/TimelineManager';
+import { ChapterReferenceService } from '../services/ChapterReferenceService';
 import { RelationGraphManager } from '../services/RelationGraphManager';
 import { TypographyManager } from '../services/TypographyManager';
 import { ChapterSorter } from '../services/ChapterSorter';
@@ -36,16 +38,19 @@ import { MobileFloatingStats } from '../ui/MobileFloatingStats';
 import { ProofreadingManager } from '../services/ProofreadingManager';
 import { WritingJourneyService } from '../services/WritingJourneyService';
 import { ImmersiveReferenceManager } from '../services/ImmersiveReferenceManager';
+import { ImmersiveManuscriptManager } from '../services/ImmersiveManuscriptManager';
 import { Logger } from '../utils/Logger';
 import { LoreCardRenderer } from '../ui/components/LoreCardRenderer';
+import { LoreHoverPopover } from '../ui/LoreHoverPopover';
 import { NativeSnapshotService } from '../services/NativeSnapshotService';
 import { ChapterSnapshotManager } from '../services/ChapterSnapshotManager';
 
 /**
  * 启动宿主插件类型
  * 插件主类同时继承自 Obsidian Plugin 并实现 WebNovelAssistantPlugin 门面
+ * settings 使用插件自有声明，避免与 SDK 1.13 新增的同名字段合并。
  */
-export type BootstrapperHost = Plugin & WebNovelAssistantPlugin & {
+export type BootstrapperHost = Omit<Plugin, 'settings'> & WebNovelAssistantPlugin & {
 	editorTracker: EditorTracker;
 	setupModalObserver(): void;
 	setupHomepage(): void;
@@ -67,6 +72,7 @@ export type BootstrapperHost = Plugin & WebNovelAssistantPlugin & {
  */
 export class PluginBootstrapper {
 	private shutdownPromise: Promise<void> | null = null;
+	private releaseNotices: (() => void) | null = null;
 
 	constructor(
 		private plugin: BootstrapperHost,
@@ -75,9 +81,12 @@ export class PluginBootstrapper {
 
 	async bootstrap(): Promise<void> {
 		try {
+			this.releaseNotices = configurePluginNotices(() => !this.plugin.isUnloading && this.plugin.settings?.showNotices === true);
+			this.plugin.register(this.releaseNotices);
 			const bootstrapStartTime = performance.now();
 			const tSettingsStart = performance.now();
 			await this.plugin.loadSettings();
+			if (this.plugin.isUnloading) return;
 			const settingsDuration = performance.now() - tSettingsStart;
 
 			ChapterSorter.setCustomRules(this.plugin.settings.chapterNamingRules || []);
@@ -125,6 +134,7 @@ export class PluginBootstrapper {
 			})();
 
 			await Promise.all([historyPromise, cachePromise, notesPromise]);
+			if (this.plugin.isUnloading) return;
 
 			const tSyncSetupStart = performance.now();
 
@@ -191,10 +201,16 @@ export class PluginBootstrapper {
 			this.plugin.menuManager.registerAllMenus();
 			this.plugin.registerCommonRibbonIcons();
 
-			this.plugin.registerEvent(this.plugin.app.workspace.on('editor-change', () => {
-				this.plugin.lastEditTime = Date.now();
+			this.plugin.registerEvent(this.plugin.app.workspace.on('editor-change', (editor, info) => {
+				const imm = this.plugin.immersiveModeManager;
+				const isMobileScoped = imm?.isMobileDataIsolationActive() ?? false;
+				if (isMobileScoped && !imm.isMainEditorOrigin(info, editor)) {
+					return;
+				}
+				const origin = { editor, info };
+				this.plugin.workerManager.handleEditorChange(info.file, origin);
 				this.plugin.adaptiveDebounceManager.debounce('editor-update', () => {
-					this.plugin.editorTracker.handleEditorChange();
+					this.plugin.editorTracker.handleEditorChange(origin);
 				});
 			}));
 			this.plugin.registerEvent(this.plugin.app.workspace.on('webnovel-workbench-book-changed', () => {
@@ -206,12 +222,26 @@ export class PluginBootstrapper {
 				if (this.plugin.settings.enableHomepage) {
 					void this.plugin.homepageManager?.refreshHomepageViews();
 				}
+				const imm = this.plugin.immersiveModeManager;
+				if (imm?.isMobileDataIsolationActive()) imm.refreshMobileTopBar();
+				else this.plugin.mobileFloatingStats?.update();
 			}));
 			this.plugin.registerEvent(this.plugin.app.workspace.on('active-leaf-change', () => {
+				const imm = this.plugin.immersiveModeManager;
+				const scopedFile = imm?.isMobileDataIsolationActive()
+					? imm.getDataScopedMainFile()
+					: this.plugin.app.workspace.getActiveFile();
+				this.plugin.workerManager.handleActiveFileChange(scopedFile);
 				void this.plugin.editorTracker.handleFileChange();
 				this.plugin.homepageManager?.handleViewMode();
 			}));
-			this.plugin.registerEvent(this.plugin.app.workspace.on('file-open', () => {
+			this.plugin.registerEvent(this.plugin.app.workspace.on('file-open', (file) => {
+				const imm = this.plugin.immersiveModeManager;
+				const isMobileScoped = imm?.isMobileDataIsolationActive() ?? false;
+				const scopedFile = isMobileScoped
+					? (imm?.getDataScopedMainFile() ?? null)
+					: file;
+				this.plugin.workerManager.handleActiveFileChange(scopedFile);
 				void this.plugin.editorTracker.handleFileChange();
 			}));
 			this.plugin.registerEvent(this.plugin.app.metadataCache.on('changed', (file) => {
@@ -221,8 +251,7 @@ export class PluginBootstrapper {
 				}, 100);
 			}));
 
-			void this.plugin.editorTracker.handleFileChange();
-			this.plugin.editorTracker.updateWordCount();
+			void this.plugin.editorTracker.handleFileChange(true);
 
 			this.plugin.registerEditorContextMenu();
 
@@ -275,7 +304,7 @@ export class PluginBootstrapper {
 							} else if (typeof ws.setLayout === 'function') {
 								await ws.setLayout(layout);
 							}
-							new Notice(t('immersive.recovered-from-crash'));
+							showPluginNotice(t('immersive.recovered-from-crash'));
 						} catch (err) {
 							Logger.error('[Plugin] 恢复沉浸模式布局失败:', err);
 						} finally {
@@ -325,6 +354,7 @@ export class PluginBootstrapper {
 		this.services.register('FileExplorerPatcher', new FileExplorerPatcher(this.plugin.app, this.plugin));
 		this.services.register('WordCounter', new WordCounter());
 		this.services.register('ImmersiveReferenceManager', new ImmersiveReferenceManager(this.plugin.app, this.plugin));
+		this.services.register('ImmersiveManuscriptManager', new ImmersiveManuscriptManager(this.plugin.app, this.plugin));
 		this.services.register('ImmersiveModeManager', new ImmersiveModeManager(this.plugin.app, this.plugin));
 		this.services.register('CommandManager', new CommandManager(this.plugin));
 		this.services.register('ViewManager', new ViewManager(this.plugin));
@@ -357,6 +387,7 @@ export class PluginBootstrapper {
 		this.services.register('ForeshadowingManager', new ForeshadowingManager(this.plugin.app, this.plugin));
 		this.services.register('TaskManager', new TaskManager(this.plugin.app, this.plugin));
 		this.services.register('TimelineManager', new TimelineManager(this.plugin.app, this.plugin));
+		this.services.register('ChapterReferenceService', new ChapterReferenceService(this.plugin.app, this.plugin));
 		this.services.register('RelationGraphManager', new RelationGraphManager(this.plugin.app, this.plugin));
 		this.services.register('TypographyManager', new TypographyManager(this.plugin.app, this.plugin));
 		this.services.register('ProofreadingManager', new ProofreadingManager(this.plugin.app, this.plugin));
@@ -371,7 +402,6 @@ export class PluginBootstrapper {
 
 		// 移动端：如果启用了智能章节排序或主页置顶，启用文件浏览器补丁
 		if (this.plugin.settings.enableSmartChapterSort || this.plugin.settings.homepagePinPosition !== 'none') {
-			ChapterSorter.setCustomRules(this.plugin.settings.chapterNamingRules || []);
 			this.plugin.app.workspace.onLayoutReady(() => {
 				if (this.plugin.isUnloading) return;
 				this.plugin.fileExplorerPatcher.enable();
@@ -412,7 +442,6 @@ export class PluginBootstrapper {
 
 		// 平板端：如果启用了智能章节排序或主页置顶，启用文件浏览器补丁
 		if (this.plugin.settings.enableSmartChapterSort || this.plugin.settings.homepagePinPosition !== 'none') {
-			ChapterSorter.setCustomRules(this.plugin.settings.chapterNamingRules || []);
 			this.plugin.app.workspace.onLayoutReady(() => {
 				if (this.plugin.isUnloading) return;
 				this.plugin.fileExplorerPatcher.enable();
@@ -468,9 +497,6 @@ export class PluginBootstrapper {
 
 		// 启用文件浏览器补丁（智能章节排序 或 创作主页置顶）
 		if (this.plugin.settings.enableSmartChapterSort || this.plugin.settings.homepagePinPosition !== 'none') {
-			// 初始化自定义章节命名规则
-			ChapterSorter.setCustomRules(this.plugin.settings.chapterNamingRules || []);
-
 			// 延迟设置，确保文件浏览器已加载
 			this.plugin.app.workspace.onLayoutReady(() => {
 				if (this.plugin.isUnloading) return;
@@ -491,25 +517,6 @@ export class PluginBootstrapper {
 			if (this.plugin.isUnloading) return;
 			this.plugin.mobileFloatingStats?.load();
 		});
-
-		this.plugin.registerEvent(this.plugin.app.workspace.on('editor-change', () => {
-			this.plugin.adaptiveDebounceManager.debounce('mobile-stats-update', () => {
-				this.plugin.mobileFloatingStats?.update();
-			});
-		}));
-		this.plugin.registerEvent(this.plugin.app.workspace.on('webnovel-workbench-book-changed', () => {
-			this.plugin.mobileFloatingStats?.update();
-		}));
-		this.plugin.registerEvent(this.plugin.app.workspace.on('active-leaf-change', () => {
-			this.plugin.mobileFloatingStats?.update();
-		}));
-
-		// 监听专注计时刷新
-		this.plugin.registerInterval(window.setInterval(() => {
-			if (this.plugin.isTracking) {
-				this.plugin.mobileFloatingStats?.update();
-			}
-		}, 1000));
 	}
 
 	/**
@@ -529,7 +536,11 @@ export class PluginBootstrapper {
 
 		// 1. 同步设置卸载状态并立即执行所有视觉与 DOM 清理（确保在首个 await 之前执行完毕，界面立刻响应）
 		this.plugin.isUnloading = true;
+		this.releaseNotices?.();
+		this.releaseNotices = null;
+		this.services.getOptional('ImmersiveModeManager')?.prepareShutdownCleanup?.();
 		this.services.getOptional('TypographyManager')?.destroy();
+		LoreHoverPopover.closeAll();
 		LoreCardRenderer.clearLoreBodyCache();
 
 		// 1.1 立即移除全局样式类
@@ -538,14 +549,15 @@ export class PluginBootstrapper {
 				'webnovel-notes-hidden',
 				'webnovel-custom-dragging',
 				'webnovel-eye-care-enabled',
-				'immersive-mode-active',
-				'immersive-hide-properties'
+				'wn-immersive-mode-active',
+				'wn-immersive-mobile-active',
+				'wn-immersive-hide-properties'
 			);
 		}
 
 		// 1.2 立即移除浮动便签 DOM 元素
 		if (typeof activeDocument !== 'undefined' && activeDocument.body?.getElementsByClassName) {
-			for (const el of Array.from(activeDocument.body.getElementsByClassName('my-floating-sticky-note'))) {
+			for (const el of Array.from(activeDocument.body.getElementsByClassName('wn-my-floating-sticky-note'))) {
 				el.remove();
 			}
 		}
@@ -608,6 +620,7 @@ export class PluginBootstrapper {
 
 			const flushSettings = async () => {
 				try {
+					await this.services.getOptional('ImmersiveManuscriptManager')?.flush();
 					await this.plugin.settingsManager.flush();
 				} catch (e) {
 					Logger.error('[WebNovel Assistant] 卸载时数据刷新失败:', e);

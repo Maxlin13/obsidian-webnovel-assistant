@@ -1,4 +1,5 @@
-import { TFile, TFolder, Vault, Component, type TAbstractFile, type WorkspaceLeaf, ItemView, Notice, Menu, Modal, Setting, setIcon } from 'obsidian';
+import { showPluginNotice } from '../services/PluginNoticeService';
+import { TFile, TFolder, Vault, Component, type TAbstractFile, type WorkspaceLeaf, ItemView, Menu, Modal, Setting, setIcon } from 'obsidian';
 import type { App, ViewStateResult } from 'obsidian';
 import type { ParsedForeshadowingEntry } from '../types/foreshadowing';
 import type { AccurateCountSettings } from '../types/settings';
@@ -12,8 +13,14 @@ import { CorkboardGridRenderer, type CorkboardGridPlugin } from './components/Co
 import { ChapterCard } from './components/ChapterCard';
 import { TimelineBoardRenderer, type TimelineBoardPlugin, type TimelineBoardTimelineManager } from './components/TimelineBoardRenderer';
 import { clearTrajectoryViewport } from './components/TrajectoryBoardRenderer';
-import type { TimelineEntry } from '../services/TimelineManager';
-import { LoreBoardRenderer, type LoreBoardPlugin, type LoreBoardRelationGraphManager, type LoreBoardCharacterManager } from './components/LoreBoardRenderer';
+import type { PendingTimelineEvent, TimelineEntry } from '../services/TimelineManager';
+import {
+	LoreBoardRenderer,
+	type LoreBoardPlugin,
+	type LoreBoardRelationGraphManager,
+	type LoreBoardCharacterManager,
+	type LoreBoardGraphRefresh
+} from './components/LoreBoardRenderer';
 import { AddLoreModal, type AddLorePlugin } from './AddLoreModal';
 import { DraggableListHelper } from '../utils/DraggableListHelper';
 import { TouchDragPolyfill } from '../utils/TouchDragPolyfill';
@@ -36,7 +43,12 @@ export {
 	getWorkbenchBoardLabel
 };
 import { Logger } from '../utils/Logger';
-import { getLoreAliasesForBook, WorkbenchFilterIndex } from '../services/WorkbenchFilterIndex';
+import {
+	getLoreAliasesForBook,
+	WorkbenchFilterIndex,
+	rememberWorkbenchSearchHistory,
+	normalizeWorkbenchSearchText
+} from '../services/WorkbenchFilterIndex';
 import { bindFilterInputEvents } from './components/FilterInputBinding';
 import { MultiSelectFilterRow } from './components/MultiSelectFilterRow';
 import { resolveChapterTemplate, type ChapterTemplateSettings } from '../utils/template';
@@ -65,6 +77,7 @@ export type WorkbenchViewSettings = Pick<
 	| 'timeline'
 	| 'foreshadowing'
 	| 'novelInfo'
+	| 'enableLorePopover'
 	| 'enableMobileLorePopover'
 	| 'lorePopoverCollapse'
 	| 'loreCardPreviewEnabled'
@@ -75,6 +88,7 @@ export type WorkbenchViewSettings = Pick<
 	| 'immersive'
 	| 'homepagePath'
 	| 'loreTemplateHistory'
+	| 'workbenchSearchHistory'
 > & {
 	task?: Pick<TaskSettings, 'fileName'>;
 };
@@ -95,7 +109,7 @@ export type WorkbenchHomepageManager = Pick<
 >;
 
 export type WorkbenchCharacterManager = LoreBoardCharacterManager &
-	Pick<CharacterManager, 'createLoreEntry' | 'getAvailableLoreCategories'>;
+	Pick<CharacterManager, 'createLoreEntry' | 'getAvailableLoreCategories' | 'getLoreContent' | 'updateLoreContent'>;
 
 export type WorkbenchForeshadowingManager = ForeshadowingBoardStatusManager &
 	Pick<ForeshadowingManager, 'findForeshadowingFile' | 'parseEntries' | 'buildChapterForeshadowingMap'>;
@@ -158,6 +172,7 @@ class NewChapterModal extends Modal {
         private onSubmit: (title: string, templateContent: string) => void
     ) {
         super(app);
+        this.modalEl.addClass('wn-plugin-modal');
     }
     onOpen() {
         const { contentEl } = this;
@@ -192,6 +207,7 @@ class NewChapterModal extends Modal {
 class ConfirmModal extends Modal {
     constructor(app: App, private message: string, private onConfirm: () => void) {
         super(app);
+        this.modalEl.addClass('wn-plugin-modal');
     }
     onOpen() {
         const { contentEl } = this;
@@ -215,6 +231,7 @@ export const WORKBENCH_VIEW_TYPE = 'webnovel-workbench';
 
 export class WorkbenchView extends ItemView {
     private static readonly FORESHADOWING_REFRESH_DEBOUNCE_MS = 150;
+    private static readonly LORE_GRAPH_REFRESH_DEBOUNCE_MS = 500;
     private plugin: WorkbenchViewPlugin;
     public currentBookPath: string | null = null;
     private isSavingMetadata: boolean = false;
@@ -230,6 +247,15 @@ export class WorkbenchView extends ItemView {
     private isClosed: boolean = false;
     private hasPendingReload: boolean = false;
     private currentBoardComponent: Component | null = null;
+    private mountedLoreGraph: {
+        bookPath: string;
+        renderId: number;
+        refresh: LoreBoardGraphRefresh;
+    } | null = null;
+    private loreGraphRefreshGeneration: number = 0;
+    private isRefreshingLoreGraph: boolean = false;
+    private hasPendingLoreGraphRefresh: boolean = false;
+    private loreGraphFilterCacheDirty: boolean = false;
     private cachedForeshadowingMap: Map<string, ParsedForeshadowingEntry[]> | null = null;
     private cachedForeshadowingBookPath: string | null = null;
     private cachedForeshadowingKey: string | null = null;
@@ -240,9 +266,110 @@ export class WorkbenchView extends ItemView {
     private readonly deferredEditorCleanups = new Map<HTMLElement, { bookPath: string | null; renderId: number; win: Window; listener: () => void }>();
     private readonly deferredTimerEntries = new Set<{ win: Window; id: number }>();
     private chapterFilterQuery: string = '';
+    private chapterFilterTags: string[] = [];
     private loreFilterQuery: string = '';
+    private loreFilterTags: string[] = [];
     private foreshadowingFilterQuery: string = '';
+    private foreshadowingFilterTags: string[] = [];
     private journeyFilterQuery: string = '';
+    private journeyFilterTags: string[] = [];
+    private pendingHistorySave: Promise<void> | null = null;
+
+    private async saveSearchHistory(): Promise<void> {
+        const previousSave = this.pendingHistorySave;
+        const currentSave = (async () => {
+            try {
+                if (previousSave) {
+                    await previousSave.catch(() => {});
+                }
+                await this.plugin.saveSettings();
+            } catch (error) {
+                console.error('[WorkbenchView] Failed to save search history:', error);
+            }
+        })();
+
+        this.pendingHistorySave = currentSave;
+        try {
+            await currentSave;
+        } finally {
+            if (this.pendingHistorySave === currentSave) {
+                this.pendingHistorySave = null;
+            }
+        }
+    }
+
+    private getFilterDraft(mode: 'default' | 'lore' | 'foreshadowing' | 'journey'): string {
+        if (mode === 'default') return this.chapterFilterQuery;
+        if (mode === 'lore') return this.loreFilterQuery;
+        if (mode === 'foreshadowing') return this.foreshadowingFilterQuery;
+        return this.journeyFilterQuery;
+    }
+
+    private setFilterDraft(mode: 'default' | 'lore' | 'foreshadowing' | 'journey', value: string): void {
+        if (mode === 'default') this.chapterFilterQuery = value;
+        else if (mode === 'lore') this.loreFilterQuery = value;
+        else if (mode === 'foreshadowing') this.foreshadowingFilterQuery = value;
+        else this.journeyFilterQuery = value;
+    }
+
+    private getFilterTags(mode: 'default' | 'lore' | 'foreshadowing' | 'journey'): string[] {
+        if (mode === 'default') return this.chapterFilterTags;
+        if (mode === 'lore') return this.loreFilterTags;
+        if (mode === 'foreshadowing') return this.foreshadowingFilterTags;
+        return this.journeyFilterTags;
+    }
+
+    private setFilterTags(mode: 'default' | 'lore' | 'foreshadowing' | 'journey', tags: string[]): void {
+        if (mode === 'default') this.chapterFilterTags = tags;
+        else if (mode === 'lore') this.loreFilterTags = tags;
+        else if (mode === 'foreshadowing') this.foreshadowingFilterTags = tags;
+        else this.journeyFilterTags = tags;
+    }
+
+    private getEffectiveTokens(mode: 'default' | 'lore' | 'foreshadowing' | 'journey'): string[] {
+        const tags = this.getFilterTags(mode);
+        const draft = this.getFilterDraft(mode).trim();
+        return draft.length > 0 ? [...tags, draft] : [...tags];
+    }
+
+    private hasActiveFilter(mode: 'default' | 'lore' | 'foreshadowing' | 'journey'): boolean {
+        return this.getFilterTags(mode).length > 0 || this.getFilterDraft(mode).trim().length > 0;
+    }
+
+    private addFilterTag(mode: 'default' | 'lore' | 'foreshadowing' | 'journey', rawTag: string): boolean {
+        const trimmed = rawTag.trim();
+        if (!trimmed) return false;
+        const normalized = normalizeWorkbenchSearchText(trimmed);
+        const currentTags = this.getFilterTags(mode);
+        if (currentTags.some(t => normalizeWorkbenchSearchText(t) === normalized)) {
+            return false;
+        }
+        this.setFilterTags(mode, [...currentTags, trimmed]);
+        const history = this.plugin.settings.workbenchSearchHistory ?? [];
+        this.plugin.settings.workbenchSearchHistory = rememberWorkbenchSearchHistory(history, trimmed);
+        void this.saveSearchHistory();
+        return true;
+    }
+
+    private removeFilterTag(mode: 'default' | 'lore' | 'foreshadowing' | 'journey', index: number): void {
+        const currentTags = [...this.getFilterTags(mode)];
+        if (index >= 0 && index < currentTags.length) {
+            currentTags.splice(index, 1);
+            this.setFilterTags(mode, currentTags);
+            this.pendingFilterFocus = {
+                mode,
+                start: this.getFilterDraft(mode).length,
+                end: this.getFilterDraft(mode).length
+            };
+            this.currentRenderId++;
+            void this.reloadBoard();
+        }
+    }
+
+    private clearFilterForMode(mode: 'default' | 'lore' | 'foreshadowing' | 'journey'): void {
+        this.setFilterTags(mode, []);
+        this.setFilterDraft(mode, '');
+    }
     private filterDebounceTimer: { win: Window; id: number } | null = null;
     private pendingFilterFocus: { mode: 'default' | 'lore' | 'foreshadowing' | 'journey'; start: number; end: number } | null = null;
     private pendingFocusRaf: { win: Window; id: number } | null = null;
@@ -255,10 +382,13 @@ export class WorkbenchView extends ItemView {
     private isJourneyDescending: boolean = true;
     private isTimelineSidebarCollapsed: boolean = false;
     private isTimelineTrajectoryMode: boolean = false;
+    private pendingTimelineQuickAddFocus: boolean = false;
+    private timelinePendingInputDraft: string = '';
     private static nextInstanceId: number = 1;
     private readonly instanceId: number = WorkbenchView.nextInstanceId++;
     private readonly refreshDebounceKey: string = `workbench-refresh-${this.instanceId}`;
     private readonly cardRefreshDebounceKey: string = `workbench-card-refresh-${this.instanceId}`;
+    private readonly loreGraphRefreshDebounceKey: string = `workbench-lore-graph-refresh-${this.instanceId}`;
 
     private scheduleRefresh(delay: number): void {
         this.cancelPendingCardUpdates();
@@ -271,6 +401,104 @@ export class WorkbenchView extends ItemView {
     private cancelPendingCardUpdates(): void {
         this.pendingCardUpdates.clear();
         this.plugin.adaptiveDebounceManager.cancel(this.cardRefreshDebounceKey);
+    }
+
+    private isLoreGraphMode(): boolean {
+        return this.sortMode === 'lore' && this.plugin.settings.loreBoardLayout === 'graph';
+    }
+
+    private scheduleLoreFileRefresh(file: TAbstractFile, oldPath?: string): boolean {
+        if (!this.isLoreGraphMode() || !this.currentBookPath || !(file instanceof TFile) || file.extension !== 'md') return false;
+
+        const bookPath = this.currentBookPath === '/' ? '' : this.currentBookPath;
+        const isLocalLore = this.isFileOrPathRelevant(file, oldPath) &&
+            (this.isLoreFile(file) || (oldPath !== undefined && this.isLorePathString(oldPath)));
+        if (!isLocalLore && !this.plugin.characterManager.getEffectiveLoreFiles(bookPath).some(candidate =>
+            candidate === file || candidate.path === file.path || candidate.path === oldPath
+        )) return false;
+
+        this.filterIndex.invalidate(file.path);
+        if (oldPath !== undefined) this.filterIndex.invalidate(oldPath);
+        this.scheduleMountedLoreGraphRefresh();
+        return true;
+    }
+
+    private cancelPendingLoreGraphRefresh(): void {
+        this.plugin.adaptiveDebounceManager.cancel(this.loreGraphRefreshDebounceKey);
+        this.loreGraphRefreshGeneration++;
+        this.hasPendingLoreGraphRefresh = false;
+    }
+
+    private scheduleMountedLoreGraphRefresh(): void {
+        if (this.isClosed) return;
+        this.loreGraphRefreshGeneration++;
+        this.hasPendingLoreGraphRefresh = false;
+        const win = this.container?.ownerDocument?.defaultView ?? window;
+        this.plugin.adaptiveDebounceManager.debounceFixed(
+            this.loreGraphRefreshDebounceKey,
+            () => { void this.refreshMountedLoreGraph(); },
+            WorkbenchView.LORE_GRAPH_REFRESH_DEBOUNCE_MS,
+            win
+        );
+    }
+
+    private handleLoreUpdated(): void {
+        if (this.isClosed) return;
+        if (this.isLoreGraphMode() && this.currentBookPath) {
+            this.loreGraphFilterCacheDirty = true;
+            this.scheduleMountedLoreGraphRefresh();
+        } else {
+            void this.reloadBoard();
+        }
+    }
+
+    private async refreshMountedLoreGraph(): Promise<void> {
+        if (this.isClosed || !this.container || !this.isLoreGraphMode()) return;
+        if (this.isReloadingBoard || this.isRefreshingLoreGraph) {
+            this.hasPendingLoreGraphRefresh = true;
+            return;
+        }
+
+        this.isRefreshingLoreGraph = true;
+        const mounted = this.mountedLoreGraph;
+        const refreshGeneration = this.loreGraphRefreshGeneration;
+        try {
+            if (!mounted || mounted.bookPath !== this.currentBookPath) {
+                await this.reloadBoard();
+                return;
+            }
+            const isStale = () => this.isClosed ||
+                this.loreGraphRefreshGeneration !== refreshGeneration ||
+                this.currentRenderId !== mounted.renderId ||
+                this.currentBookPath !== mounted.bookPath ||
+                !this.isLoreGraphMode() ||
+                this.mountedLoreGraph !== mounted;
+
+            const { matchedLoreHeadings, totalCount } = await this.getLoreFilterResults(mounted.bookPath, isStale);
+            if (isStale()) return;
+
+            const handled = await mounted.refresh(matchedLoreHeadings, isStale);
+            if (isStale()) return;
+            if (!handled) {
+                await this.reloadBoard();
+                return;
+            }
+
+            const countEl = this.container.querySelector('.wn-workbench-filter-count');
+            const countText = t('corkboard.filter-result-count', {
+                matched: String(matchedLoreHeadings?.size ?? totalCount),
+                total: String(totalCount)
+            });
+            if (countEl && countEl.textContent !== countText) countEl.textContent = countText;
+        } catch (error) {
+            console.error('[WorkbenchView] Failed to refresh mounted lore graph:', error);
+        } finally {
+            this.isRefreshingLoreGraph = false;
+            if (this.hasPendingLoreGraphRefresh) {
+                this.hasPendingLoreGraphRefresh = false;
+                void this.refreshMountedLoreGraph();
+            }
+        }
     }
 
     constructor(leaf: WorkspaceLeaf, plugin: WorkbenchViewPlugin) {
@@ -287,6 +515,7 @@ export class WorkbenchView extends ItemView {
         // 监听文件或元数据变化以刷新视图
         this.registerEvent(this.app.vault.on('create', (file) => {
             if (this.isSavingMetadata) return;
+            if (this.scheduleLoreFileRefresh(file)) return;
             if (!this.isFileOrPathRelevant(file)) return;
             this.filterIndex.invalidate(file.path);
             this.invalidateForeshadowingCache();
@@ -294,7 +523,10 @@ export class WorkbenchView extends ItemView {
         }));
         this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
             if (this.isSavingMetadata) return;
-            if (!this.isFileOrPathRelevant(file, oldPath)) return;
+            if (!this.isFileOrPathRelevant(file, oldPath)) {
+                this.scheduleLoreFileRefresh(file, oldPath);
+                return;
+            }
 
             if (this.currentBookPath !== null) {
                 if (oldPath === this.currentBookPath) {
@@ -308,6 +540,8 @@ export class WorkbenchView extends ItemView {
                 }
             }
 
+            if (this.scheduleLoreFileRefresh(file, oldPath)) return;
+
             this.filterIndex.invalidate(oldPath);
             this.filterIndex.invalidate(file.path);
             this.invalidateForeshadowingCache();
@@ -315,6 +549,7 @@ export class WorkbenchView extends ItemView {
         }));
         this.registerEvent(this.app.vault.on('delete', (file) => {
             if (this.isSavingMetadata) return;
+            if (this.scheduleLoreFileRefresh(file)) return;
             if (!this.isFileOrPathRelevant(file)) return;
             this.filterIndex.invalidate(file.path);
             this.invalidateForeshadowingCache();
@@ -355,12 +590,14 @@ export class WorkbenchView extends ItemView {
                 this.currentTimelineLoreFilter = [];
                 this.currentForeshadowingSelectedTags = [];
                 this.currentTimelineFilter = [];
+                this.timelinePendingInputDraft = '';
+                this.pendingTimelineQuickAddFocus = false;
                 void this.reloadBoard();
             }
         }));
         this.registerEvent(
             this.app.workspace.on('webnovel-workbench-lore-updated', () => {
-                void this.reloadBoard();
+                this.handleLoreUpdated();
             })
         );
         this.registerEvent(
@@ -493,8 +730,12 @@ export class WorkbenchView extends ItemView {
     }
 
     private isLoreFile(file: TFile): boolean {
+        return this.isLorePathString(file.path);
+    }
+
+    private isLorePathString(path: string): boolean {
         const lorePath = this.plugin.settings.loreFolderName || t('common.default-lore-folder-name');
-        return file.path.includes(`/${lorePath}/`) || file.path.startsWith(`${lorePath}/`);
+        return path.includes(`/${lorePath}/`) || path.startsWith(`${lorePath}/`);
     }
 
     private isEligibleChapterFile(file: TFile): boolean {
@@ -526,7 +767,7 @@ export class WorkbenchView extends ItemView {
 
     private canIncrementallyRefresh(file: TFile): boolean {
         if (this.sortMode !== 'default') return false;
-        if (this.chapterFilterQuery.trim().length > 0 || this.isChapterImportantOnly) return false;
+        if (this.hasActiveFilter('default') || this.isChapterImportantOnly) return false;
         if (!this.container || !this.container.querySelector('.wn-corkboard-grid')) return false;
         if (!this.isEligibleChapterFile(file)) return false;
         if (!this.findCardElement(file.path)) return false;
@@ -717,7 +958,7 @@ export class WorkbenchView extends ItemView {
             return;
         }
 
-        if (this.sortMode !== 'default' || this.chapterFilterQuery.trim().length > 0 || this.isChapterImportantOnly) {
+        if (this.sortMode !== 'default' || this.hasActiveFilter('default') || this.isChapterImportantOnly) {
             this.pendingCardUpdates.clear();
             void this.reloadBoard();
             return;
@@ -802,6 +1043,8 @@ export class WorkbenchView extends ItemView {
 
         if (!this.plugin.cacheManager.isFileInWorkspace(file)) return;
 
+        if (this.scheduleLoreFileRefresh(file)) return;
+
         if (!this.isFileOrPathRelevant(file)) return;
 
         this.filterIndex.invalidate(file.path);
@@ -848,6 +1091,8 @@ export class WorkbenchView extends ItemView {
             this.currentTimelineLoreFilter = [];
             this.currentForeshadowingSelectedTags = [];
             this.currentTimelineFilter = [];
+            this.timelinePendingInputDraft = '';
+            this.pendingTimelineQuickAddFocus = false;
             void this.reloadBoard();
             this.app.workspace.trigger('webnovel-workbench-book-changed', path);
         }
@@ -860,7 +1105,7 @@ export class WorkbenchView extends ItemView {
         const fromFolder = fromPath.substring(0, fromPath.lastIndexOf('/'));
         const toFolder = toPath.substring(0, toPath.lastIndexOf('/'));
         if (fromFolder !== toFolder) {
-            new Notice(t('error.cross-volume-drag-not-supported'));
+            showPluginNotice(t('error.cross-volume-drag-not-supported'));
             return;
         }
 
@@ -1043,7 +1288,7 @@ export class WorkbenchView extends ItemView {
                 this.plugin.fileExplorerPatcher.refreshAllExplorers();
                 void this.reloadBoard();
             } catch (e) {
-                new Notice(t('workbench.rename-failed', { error: String(e) }) || ('重命名失败: ' + String(e)));
+                showPluginNotice(t('workbench.rename-failed', { error: String(e) }) || ('重命名失败: ' + String(e)));
             } finally {
                 window.setTimeout(() => { this.isSavingMetadata = false; }, 500);
             }
@@ -1076,6 +1321,8 @@ export class WorkbenchView extends ItemView {
             this.currentTimelineLoreFilter = [];
             this.currentForeshadowingSelectedTags = [];
             this.currentTimelineFilter = [];
+            this.timelinePendingInputDraft = '';
+            this.pendingTimelineQuickAddFocus = false;
             void this.reloadBoard();
             this.app.workspace.trigger('webnovel-workbench-book-changed', this.currentBookPath);
         }
@@ -1092,12 +1339,36 @@ export class WorkbenchView extends ItemView {
         return 'laptop';
     }
 
+    private readonly scrollWorkbenchHorizontally = (event: WheelEvent): void => {
+        if (event.defaultPrevented || !event.cancelable || event.ctrlKey || event.metaKey || event.shiftKey || event.deltaX || !event.deltaY) return;
+        const win = this.container.ownerDocument.defaultView;
+        const target = event.target as Element | null;
+        if (!win || target?.nodeType !== 1) return;
+
+        for (let el: Element | null = target; el && this.container.contains(el); el = el.parentElement) {
+            const overflowsX = el.scrollWidth > el.clientWidth;
+            const overflowsY = el.scrollHeight > el.clientHeight;
+            if (!overflowsX && !overflowsY) continue;
+
+            const style = win.getComputedStyle(el);
+            if (overflowsY && (style.overflowY === 'auto' || style.overflowY === 'scroll')) return;
+            if (!overflowsX || (style.overflowX !== 'auto' && style.overflowX !== 'scroll')) continue;
+
+            const scale = event.deltaMode === 2 ? el.clientWidth : event.deltaMode === 1 ? (parseFloat(style.lineHeight) || 16) : 1;
+            const before = el.scrollLeft;
+            el.scrollLeft += event.deltaY * scale;
+            if (el.scrollLeft !== before) event.preventDefault();
+            return;
+        }
+    };
+
     async onOpen(): Promise<void> {
         this.isClosed = false;
         this.sortMode = this.resolveActiveSortMode(this.plugin.settings.corkboardSortMode);
         this.container = this.contentEl;
         this.container.empty();
-        this.container.addClass('wn-corkboard-container');
+        this.container.addClass('wn-corkboard-container', 'wn-workbench-container');
+        this.container.addEventListener('wheel', this.scrollWorkbenchHorizontally, { passive: false });
         
         if (this.touchPolyfillCleanup) {
             this.touchPolyfillCleanup();
@@ -1133,6 +1404,7 @@ export class WorkbenchView extends ItemView {
 
     async onClose(): Promise<void> {
         this.isClosed = true;
+        this.contentEl.removeEventListener('wheel', this.scrollWorkbenchHorizontally);
         this.chapterMetadataSnapshots = new WeakMap();
         clearTrajectoryViewport(this.leaf);
         this.hasPendingReload = false;
@@ -1140,7 +1412,10 @@ export class WorkbenchView extends ItemView {
         this.plugin.adaptiveDebounceManager.cancel(this.refreshDebounceKey);
         this.invalidateForeshadowingCache();
         this.cancelPendingCardUpdates();
+        this.cancelPendingLoreGraphRefresh();
+        this.loreGraphFilterCacheDirty = false;
         this.clearDeferredEditorState();
+        this.mountedLoreGraph = null;
         if (this.currentBoardComponent) {
             this.currentBoardComponent.unload();
             this.currentBoardComponent = null;
@@ -1149,6 +1424,7 @@ export class WorkbenchView extends ItemView {
         this.cancelPendingFocusRaf();
         this.cancelPendingTimelineScrollRaf();
         this.pendingFilterFocus = null;
+        this.pendingTimelineQuickAddFocus = false;
         this.filterIndex.clear();
         if (this.touchPolyfillCleanup) {
             this.touchPolyfillCleanup();
@@ -1159,6 +1435,14 @@ export class WorkbenchView extends ItemView {
             this.draggableListCleanup = null;
         }
         this.container.empty();
+
+        if (this.pendingHistorySave) {
+            try {
+                await this.pendingHistorySave;
+            } catch {
+                // Ignore errors during view close
+            }
+        }
     }
 
     private clearFilterTimer(): void {
@@ -1191,11 +1475,7 @@ export class WorkbenchView extends ItemView {
         matchedCount: number,
         totalCount: number
     ): void {
-        const query = mode === 'default'
-            ? this.chapterFilterQuery
-            : (mode === 'lore'
-                ? this.loreFilterQuery
-                : (mode === 'foreshadowing' ? this.foreshadowingFilterQuery : this.journeyFilterQuery));
+        const query = this.getFilterDraft(mode);
         const bar = container.createDiv('wn-workbench-filter-bar');
 
         bar.createSpan({
@@ -1206,9 +1486,28 @@ export class WorkbenchView extends ItemView {
             })
         });
 
-        const inputWrapper = bar.createDiv('wn-workbench-filter-input-wrapper');
+        const inputWrapper = bar.createDiv('wn-workbench-filter-input-wrapper wn-workbench-filter-tag-search');
         const searchIcon = inputWrapper.createSpan('wn-workbench-filter-icon');
         setIcon(searchIcon, 'search');
+
+        const tags = this.getFilterTags(mode);
+        if (tags.length > 0) {
+            const tagsWrapper = inputWrapper.createSpan('wn-workbench-filter-tags');
+            tags.forEach((tag, index) => {
+                const tagEl = tagsWrapper.createSpan('wn-workbench-filter-tag');
+                tagEl.createSpan({ cls: 'wn-workbench-filter-tag-text', text: tag });
+                const removeBtn = tagEl.createEl('button', {
+                    type: 'button',
+                    cls: 'clickable-icon wn-workbench-filter-tag-remove'
+                });
+                removeBtn.setAttr('aria-label', t('corkboard.filter-tag-remove', { keyword: tag }));
+                setIcon(removeBtn, 'x');
+                removeBtn.onclick = (e) => {
+                    e?.stopPropagation?.();
+                    this.removeFilterTag(mode, index);
+                };
+            });
+        }
 
         const input = inputWrapper.createEl('input', {
             type: 'search',
@@ -1216,9 +1515,9 @@ export class WorkbenchView extends ItemView {
         });
         input.value = query;
         input.placeholder = mode === 'default'
-            ? t('corkboard.filter-chapters-placeholder')
+            ? t('corkboard.filter-workbench-chapters-placeholder')
             : (mode === 'lore'
-                ? t('corkboard.filter-lore-placeholder')
+                ? t('corkboard.filter-workbench-lore-placeholder')
                 : (mode === 'foreshadowing'
                     ? t('corkboard.filter-foreshadowing-placeholder')
                     : t('corkboard.filter-journey-placeholder')));
@@ -1231,7 +1530,6 @@ export class WorkbenchView extends ItemView {
         clearButton.setAttr('role', 'button');
         clearButton.setAttr('tabindex', '0');
         clearButton.setAttr('aria-label', t('corkboard.filter-clear'));
-        clearButton.title = t('corkboard.filter-clear');
         setIcon(clearButton, 'x');
 
         const filterActions = (mode === 'default' || mode === 'foreshadowing' || mode === 'journey')
@@ -1291,6 +1589,7 @@ export class WorkbenchView extends ItemView {
         }
 
         if (mode === 'lore') {
+            bar.addClass('wn-workbench-filter-bar-lore');
             const layoutSwitcher = bar.createDiv('wn-lore-board-layout-switcher');
             const layoutMode = this.plugin.settings.loreBoardLayout || 'table';
             const modes = [
@@ -1316,6 +1615,27 @@ export class WorkbenchView extends ItemView {
             input,
             inputWrapper,
             clearButton,
+            hasActiveTags: () => this.getFilterTags(mode).length > 0,
+            onEnter: (draft) => {
+                const trimmed = draft.trim();
+                if (trimmed) {
+                    this.addFilterTag(mode, trimmed);
+                }
+                input.value = '';
+                this.setFilterDraft(mode, '');
+                this.scheduleFilterRefresh(mode, input, true);
+            },
+            onClear: () => {
+                this.clearFilterForMode(mode);
+            },
+            onEscape: () => {
+                if (this.getFilterTags(mode).length > 0) {
+                    this.setFilterTags(mode, []);
+                    this.scheduleFilterRefresh(mode, input, true);
+                    return true;
+                }
+                return false;
+            },
             onCompositionStart: () => {
                 // Do not allow a previous query render to replace the input during IME composition.
                 this.currentRenderId++;
@@ -1325,14 +1645,51 @@ export class WorkbenchView extends ItemView {
                 this.scheduleFilterRefresh(mode, input, immediate);
             }
         });
+
+        const historyList = this.plugin.settings.workbenchSearchHistory ?? [];
+        if (historyList.length > 0) {
+            const historyBar = container.createDiv('wn-workbench-filter-history');
+            historyBar.createSpan({
+                cls: 'wn-workbench-filter-history-label',
+                text: t('corkboard.filter-history-label')
+            });
+            const itemsContainer = historyBar.createDiv('wn-workbench-filter-history-items');
+            for (const item of historyList) {
+                const btn = itemsContainer.createEl('button', {
+                    type: 'button',
+                    cls: 'wn-workbench-filter-history-item',
+                    text: item
+                });
+                btn.setAttr('aria-label', item);
+                btn.onclick = () => {
+                    this.addFilterTag(mode, item);
+                    this.pendingFilterFocus = {
+                        mode,
+                        start: this.getFilterDraft(mode).length,
+                        end: this.getFilterDraft(mode).length
+                    };
+                    this.currentRenderId++;
+                    void this.reloadBoard();
+                };
+            }
+            const clearHistoryBtn = historyBar.createEl('button', {
+                type: 'button',
+                cls: 'wn-workbench-filter-history-clear',
+                text: t('corkboard.filter-history-clear')
+            });
+            clearHistoryBtn.setAttr('aria-label', t('corkboard.filter-history-clear'));
+            clearHistoryBtn.onclick = async () => {
+                this.plugin.settings.workbenchSearchHistory = [];
+                await this.saveSearchHistory();
+                this.currentRenderId++;
+                void this.reloadBoard();
+            };
+        }
     }
 
     private scheduleFilterRefresh(mode: 'default' | 'lore' | 'foreshadowing' | 'journey', input: HTMLInputElement, immediate: boolean = false): void {
         if (this.isClosed) return;
-        if (mode === 'default') this.chapterFilterQuery = input.value;
-        else if (mode === 'lore') this.loreFilterQuery = input.value;
-        else if (mode === 'foreshadowing') this.foreshadowingFilterQuery = input.value;
-        else this.journeyFilterQuery = input.value;
+        this.setFilterDraft(mode, input.value);
 
         this.pendingFilterFocus = {
             mode,
@@ -1380,12 +1737,33 @@ export class WorkbenchView extends ItemView {
         });
     }
 
+    private restorePendingTimelineQuickAddFocus(renderId: number = this.currentRenderId): void {
+        if (!this.pendingTimelineQuickAddFocus || this.sortMode !== 'timeline' || this.isTimelineTrajectoryMode) return;
+        const input = this.container.querySelector<HTMLInputElement>('.wn-timeline-pending-quick-input');
+        if (!input) return;
+
+        this.pendingTimelineQuickAddFocus = false;
+        this.cancelPendingFocusRaf();
+
+        const win = input.ownerDocument?.defaultView ?? this.container.ownerDocument.win;
+        const rafEntry = { win, id: 0 };
+        this.pendingFocusRaf = rafEntry;
+        rafEntry.id = win.requestAnimationFrame(() => {
+            if (this.pendingFocusRaf !== rafEntry) return;
+            this.pendingFocusRaf = null;
+            if (this.isClosed || this.currentRenderId !== renderId) return;
+            if (!input.isConnected) return;
+            input.focus({ preventScroll: true });
+        });
+    }
+
     public clearSearchInput(): void {
         const mode = (this.sortMode === 'lore')
             ? 'lore'
             : (this.sortMode === 'foreshadowing'
                 ? 'foreshadowing'
                 : (this.sortMode === 'journey' ? 'journey' : 'default'));
+        this.clearFilterForMode(mode);
         const input = this.container.querySelector<HTMLInputElement>(
             `.wn-workbench-filter-input[data-filter-mode="${mode}"]`
         );
@@ -1398,16 +1776,13 @@ export class WorkbenchView extends ItemView {
             }
             this.scheduleFilterRefresh(mode, input, true);
         } else {
-            if (mode === 'default') this.chapterFilterQuery = '';
-            else if (mode === 'lore') this.loreFilterQuery = '';
-            else if (mode === 'foreshadowing') this.foreshadowingFilterQuery = '';
-            else if (mode === 'journey') this.journeyFilterQuery = '';
             void this.reloadBoard();
         }
     }
 
     public async reloadBoard(): Promise<void> {
         this.cancelPendingCardUpdates();
+        this.cancelPendingLoreGraphRefresh();
         if (!this.container || this.isClosed) return;
         if (this.isReloadingBoard) {
             this.hasPendingReload = true;
@@ -1426,12 +1801,23 @@ export class WorkbenchView extends ItemView {
         try {
             let timelineScrollTop = 0;
             let sidebarScrollTop = 0;
+            let pendingListScrollTop = 0;
+            let unscheduledListScrollTop = 0;
             let defaultScrollTop = 0;
             if (this.sortMode === 'timeline') {
                 const mainCol = this.container.querySelector('.wn-timeline-waterfall-main') as HTMLElement;
                 if (mainCol) timelineScrollTop = mainCol.scrollTop;
                 const sideCol = this.container.querySelector('.wn-timeline-waterfall-sidebar') as HTMLElement;
                 if (sideCol) sidebarScrollTop = sideCol.scrollTop;
+                const pendingList = this.container.querySelector('.wn-timeline-pending-list') as HTMLElement;
+                if (pendingList) pendingListScrollTop = pendingList.scrollTop;
+                const unscheduledList = this.container.querySelector('.wn-timeline-unscheduled-list') as HTMLElement;
+                if (unscheduledList) unscheduledListScrollTop = unscheduledList.scrollTop;
+                const doc = this.container.ownerDocument;
+                const activeEl = doc?.activeElement as HTMLElement | null;
+                if (activeEl?.classList?.contains?.('wn-timeline-pending-quick-input')) {
+                    this.pendingTimelineQuickAddFocus = true;
+                }
             } else {
                 defaultScrollTop = this.container.scrollTop;
             }
@@ -1448,6 +1834,7 @@ export class WorkbenchView extends ItemView {
                     text: t('corkboard.please-open-file'),
                     cls: 'wn-corkboard-hint'
                 });
+                this.mountedLoreGraph = null;
                 this.currentBoardComponent = null;
                 prevComponent?.unload();
             }
@@ -1471,6 +1858,10 @@ export class WorkbenchView extends ItemView {
                                 if (mainCol) mainCol.scrollTop = timelineScrollTop;
                                 const sideCol = this.container.querySelector('.wn-timeline-waterfall-sidebar') as HTMLElement;
                                 if (sideCol) sideCol.scrollTop = sidebarScrollTop;
+                                const pendingList = this.container.querySelector('.wn-timeline-pending-list') as HTMLElement;
+                                if (pendingList) pendingList.scrollTop = pendingListScrollTop;
+                                const unscheduledList = this.container.querySelector('.wn-timeline-unscheduled-list') as HTMLElement;
+                                if (unscheduledList) unscheduledList.scrollTop = unscheduledListScrollTop;
                             }
                         } finally {
                             resolve();
@@ -1485,8 +1876,35 @@ export class WorkbenchView extends ItemView {
             if (this.hasPendingReload && !this.isClosed) {
                 this.hasPendingReload = false;
                 void this.reloadBoard();
+            } else if (this.hasPendingLoreGraphRefresh && !this.isRefreshingLoreGraph) {
+                this.hasPendingLoreGraphRefresh = false;
+                void this.refreshMountedLoreGraph();
             }
         }
+    }
+
+    private async getLoreFilterResults(bookPath: string, isStale: () => boolean): Promise<{
+        matchedLoreHeadings?: ReadonlySet<string>;
+        totalCount: number;
+    }> {
+        await this.plugin.characterManager.ensureInitialized();
+        if (isStale()) return { totalCount: 0 };
+
+        if (this.loreGraphFilterCacheDirty && this.isLoreGraphMode()) {
+            this.loreGraphFilterCacheDirty = false;
+            for (const file of this.plugin.characterManager.getEffectiveLoreFiles(bookPath === '/' ? '' : bookPath)) {
+                this.filterIndex.invalidate(file.path);
+            }
+        }
+        const entries = this.plugin.characterManager.getLoreEntriesInFileOrder(bookPath || '/');
+        const tokens = this.getEffectiveTokens('lore');
+        const matchedLoreHeadings = tokens.length > 0 ? await this.filterIndex.filterLoreEntries(
+            entries,
+            getLoreAliasesForBook(this.plugin.characterManager, bookPath || '/'),
+            tokens,
+            isStale
+        ) : undefined;
+        return { matchedLoreHeadings, totalCount: entries.length };
     }
 
     private async renderBoard(): Promise<void> {
@@ -1687,7 +2105,7 @@ export class WorkbenchView extends ItemView {
                                         Logger.error('[WorkbenchView] Failed to record work status journey event:', journeyErr);
                                     }
                                 }
-                                new Notice(t('corkboard.status-updated', { status: getNovelStatusText(st) }) || `状态已更新：${getNovelStatusText(st)}`);
+                                showPluginNotice(t('corkboard.status-updated', { status: getNovelStatusText(st) }) || `状态已更新：${getNovelStatusText(st)}`);
                             });
                     });
                 }
@@ -1722,7 +2140,7 @@ export class WorkbenchView extends ItemView {
                     lastPlatform,
                     async (entry) => {
                         await manager.addEntry(entry, bookFolder);
-                        new Notice(t('notice.task-added') || '任务已添加');
+                        showPluginNotice(t('notice.task-added') || '任务已添加');
                     },
                     bookFolder
                 ).open();
@@ -1776,7 +2194,7 @@ export class WorkbenchView extends ItemView {
                                 Logger.error('[WorkbenchView] Failed to record chapter create journey event:', journeyErr);
                             }
                         }
-                        new Notice((t('corkboard.new-chapter-success')) + title);
+                        showPluginNotice((t('corkboard.new-chapter-success')) + title);
                         // 留在工作台，仅刷新面板
                         void this.reloadBoard();
                         window.setTimeout(() => {
@@ -1785,7 +2203,7 @@ export class WorkbenchView extends ItemView {
                     }).catch(e => {
                         this.isSavingMetadata = false;
                         console.error(e);
-                        new Notice(t('corkboard.new-chapter-failed'));
+                        showPluginNotice(t('corkboard.new-chapter-failed'));
                     });
                 }).open();
             };
@@ -1826,6 +2244,7 @@ export class WorkbenchView extends ItemView {
         });
 
         let loadedTimelineEntries: TimelineEntry[] | null | undefined;
+        let loadedPendingEvents: PendingTimelineEvent[] | undefined;
         if (this.sortMode === 'timeline') {
             const bar = header.createDiv('wn-workbench-filter-bar wn-workbench-timeline-layout-bar');
 
@@ -1833,7 +2252,14 @@ export class WorkbenchView extends ItemView {
 
             const timelineManager = this.plugin.timelineManager;
             const bookFolder = this.currentBookPath === '/' ? '' : (this.currentBookPath || '');
-            loadedTimelineEntries = await timelineManager.loadEntries(bookFolder);
+            if (typeof timelineManager.loadDocument === 'function') {
+                const loadedDoc = await timelineManager.loadDocument(bookFolder);
+                loadedTimelineEntries = loadedDoc ? loadedDoc.entries : null;
+                loadedPendingEvents = loadedDoc ? loadedDoc.pendingEvents : [];
+            } else {
+                loadedTimelineEntries = await timelineManager.loadEntries(bookFolder);
+                loadedPendingEvents = [];
+            }
             const allEntries = loadedTimelineEntries || [];
 
             // 1. Type Filter (multi-select)
@@ -1927,34 +2353,24 @@ export class WorkbenchView extends ItemView {
                 : displayFiles;
             filteredChapterFiles = await this.filterIndex.filterChapters(
                 candidateFiles,
-                this.chapterFilterQuery,
+                this.getEffectiveTokens('default'),
                 (file) => {
                     const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter;
                     return frontmatter?.synopsis ?? frontmatter?.Synopsis ?? frontmatter?.['摘要'] ?? '';
-                }
+                },
+                (file) => {
+                    const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter;
+                    return frontmatter?.status || frontmatter?.Status || frontmatter?.['状态'] || 'unwritten';
+                },
+                () => this.currentRenderId !== renderId || this.isClosed
             );
             if (this.currentRenderId !== renderId) return;
             this.renderFilterBar(header, 'default', filteredChapterFiles.length, files.length);
         } else if (this.sortMode === 'lore') {
-            await this.plugin.characterManager.ensureInitialized();
-            const normalizedBookPath = this.currentBookPath === '' ? '/' : this.currentBookPath;
-            const loreEntries = this.plugin.characterManager.getLoreEntriesInFileOrder(normalizedBookPath);
-            const hasQuery = this.loreFilterQuery.trim().length > 0;
-
-            if (hasQuery) {
-                matchedLoreHeadings = await this.filterIndex.filterLoreEntries(
-                    loreEntries,
-                    getLoreAliasesForBook(this.plugin.characterManager, normalizedBookPath),
-                    this.loreFilterQuery
-                );
-            }
-            if (this.currentRenderId !== renderId) return;
-            this.renderFilterBar(
-                header,
-                'lore',
-                matchedLoreHeadings?.size ?? loreEntries.length,
-                loreEntries.length
-            );
+            const loreFilter = await this.getLoreFilterResults(capturedBookPath, isRenderStale);
+            if (isRenderStale()) return;
+            matchedLoreHeadings = loreFilter.matchedLoreHeadings;
+            this.renderFilterBar(header, 'lore', matchedLoreHeadings?.size ?? loreFilter.totalCount, loreFilter.totalCount);
         } else if (this.sortMode === 'foreshadowing') {
             if (this.currentBookPath && this.plugin.foreshadowingManager) {
                 const fmFolder = this.currentBookPath === '/' ? '' : this.currentBookPath;
@@ -1966,13 +2382,13 @@ export class WorkbenchView extends ItemView {
             }
             if (isRenderStale()) return;
 
-            const fQuery = this.foreshadowingFilterQuery;
+            const fTokens = this.getEffectiveTokens('foreshadowing');
             const selectedTags = this.currentForeshadowingSelectedTags;
             const onlyImportant = this.isForeshadowingImportantOnly;
-            const hasFilter = Boolean(fQuery.trim().length > 0 || selectedTags.length > 0 || onlyImportant);
+            const hasFilter = Boolean(fTokens.length > 0 || selectedTags.length > 0 || onlyImportant);
             const matchedForeshadowingCount = hasFilter
                 ? ForeshadowingBoardRenderer.filterEntries(foreshadowingEntriesList, {
-                    query: fQuery,
+                    query: this.getEffectiveTokens('foreshadowing'),
                     selectedTags,
                     onlyImportant
                 }).length
@@ -1989,9 +2405,9 @@ export class WorkbenchView extends ItemView {
                 ? await this.plugin.writingJourneyService?.getJourneyLog(this.currentBookPath)
                 : null;
             const rawEvents = journeyResult?.status === 'valid' ? (journeyResult.log?.events || []) : [];
-            const jTrimmed = this.journeyFilterQuery.trim().toLowerCase();
-            const jMatchedCount = jTrimmed
-                ? rawEvents.filter(ev => WritingJourneyBoardRenderer.matchesQuery(ev, jTrimmed)).length
+            const jTokens = this.getEffectiveTokens('journey');
+            const jMatchedCount = jTokens.length > 0
+                ? rawEvents.filter(ev => WritingJourneyBoardRenderer.matchesQuery(ev, jTokens)).length
                 : rawEvents.length;
             if (isRenderStale()) return;
             this.renderFilterBar(
@@ -2004,6 +2420,7 @@ export class WorkbenchView extends ItemView {
 
         const renderComponent = new Component();
         renderComponent.load();
+        let refreshLoreGraph: LoreBoardGraphRefresh | void = undefined;
         try {
             if (this.sortMode === 'timeline') {
                 await TimelineBoardRenderer.render({
@@ -2016,6 +2433,7 @@ export class WorkbenchView extends ItemView {
                     foreshadowingMap,
                     currentBookPath: this.currentBookPath || '',
                     loadedEntries: loadedTimelineEntries,
+                    loadedPendingEvents,
                     currentTimelineFilter: this.currentTimelineFilter,
                     currentTimelineLoreFilter: this.currentTimelineLoreFilter,
                     onSaveStateChange: (isSaving) => { this.handleSaveStateChange(isSaving); },
@@ -2033,10 +2451,17 @@ export class WorkbenchView extends ItemView {
                         this.isTimelineSidebarCollapsed = !this.isTimelineSidebarCollapsed;
                         this.currentRenderId++;
                         void this.reloadBoard();
+                    },
+                    pendingInputDraft: this.timelinePendingInputDraft,
+                    onPendingInputDraftChange: (draft: string) => {
+                        this.timelinePendingInputDraft = draft;
+                    },
+                    onRequestPendingInputFocus: () => {
+                        this.pendingTimelineQuickAddFocus = true;
                     }
                 });
             } else if (this.sortMode === 'lore') {
-                await LoreBoardRenderer.render({
+                refreshLoreGraph = await LoreBoardRenderer.render({
                     ownerComponent: renderComponent,
                     app: this.app,
                     plugin: this.plugin,
@@ -2054,7 +2479,7 @@ export class WorkbenchView extends ItemView {
                     container: buffer,
                     entries: foreshadowingEntriesList,
                     foreshadowingFile: foreshadowingFileObj,
-                    query: this.foreshadowingFilterQuery,
+                    query: this.getEffectiveTokens('foreshadowing'),
                     selectedTags: this.currentForeshadowingSelectedTags,
                     onlyImportant: this.isForeshadowingImportantOnly,
                     currentBookPath: this.currentBookPath || '',
@@ -2074,11 +2499,11 @@ export class WorkbenchView extends ItemView {
                     plugin: this.plugin,
                     container: buffer,
                     currentBookPath: this.currentBookPath || '',
-                    query: this.journeyFilterQuery,
+                    query: this.getEffectiveTokens('journey'),
                     isDescending: this.isJourneyDescending
                 });
             } else if (this.sortMode === 'default') {
-                if (filteredChapterFiles.length === 0 && (this.chapterFilterQuery.trim().length > 0 || this.isChapterImportantOnly)) {
+                if (filteredChapterFiles.length === 0 && (this.hasActiveFilter('default') || this.isChapterImportantOnly)) {
                     buffer.createDiv({ cls: 'wn-corkboard-empty-msg', text: t('corkboard.filter-no-results') });
                 } else {
                     this.renderOrderedBoard(buffer, filteredChapterFiles, foreshadowingMap);
@@ -2106,12 +2531,28 @@ export class WorkbenchView extends ItemView {
             while (buffer.firstChild) {
                 fragment.appendChild(buffer.firstChild);
             }
+            const activeElement = this.container.ownerDocument.activeElement;
+            const restoreSidebarFocus = this.sortMode === 'timeline' && activeElement && this.container.contains(activeElement)
+                && (activeElement.classList.contains('wn-timeline-sidebar-collapse-btn')
+                    || activeElement.classList.contains('wn-timeline-sidebar-expand-handle'));
             this.container.empty();
             this.container.toggleClass('is-timeline-mode', this.sortMode === 'timeline');
             this.container.appendChild(fragment);
             this.currentBoardComponent = renderComponent;
+            this.mountedLoreGraph = refreshLoreGraph ? {
+                bookPath: capturedBookPath,
+                renderId: capturedRenderId,
+                refresh: refreshLoreGraph
+            } : null;
             prevComponent?.unload();
             this.restorePendingFilterFocus(renderId);
+            this.restorePendingTimelineQuickAddFocus(renderId);
+            if (restoreSidebarFocus) {
+                const selector = this.isTimelineSidebarCollapsed
+                    ? '.wn-timeline-sidebar-expand-handle'
+                    : '.wn-timeline-sidebar-collapse-btn';
+                this.container.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
+            }
             const tSwap = performance.now();
             Logger.info(`[Perf Phase] Workbench.bufferSwap: ${(tSwap - tSwapStart).toFixed(2)}ms`);
             Logger.info(`[Perf] Workbench renderBoard completed in ${(tSwap - tStart).toFixed(2)}ms (mode=${this.sortMode}, files=${files.length})`);

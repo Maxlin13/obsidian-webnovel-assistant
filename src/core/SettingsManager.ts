@@ -1,15 +1,19 @@
+import { showPluginNotice } from '../services/PluginNoticeService';
 import { Logger } from '../utils/Logger';
 import { t } from '../i18n';
 import { detectLocale } from '../i18n';
 import type { WebNovelAssistantPlugin } from '../types/plugin';
 import { getLocalizedDefaults } from '../i18n/data-keys';
-import { Notice } from 'obsidian';
 import type { AccurateCountSettings, ImmersiveModeSettings, ObsSettings } from '../types/settings';
 import type { TaskSettings } from '../types/task';
 import { VALIDATION_RULES, FLAT_OBS_KEYS, FLAT_IMMERSIVE_KEYS } from '../constants';
 import type { ValidationResult } from '../utils/validation';
 import { JsonSnapshotStore } from '../utils/JsonSnapshotStore';
 import { normalizeLoreTemplateHistory } from '../services/LoreTemplateService';
+import { sanitizeWorkbenchSearchHistory } from '../services/WorkbenchFilterIndex';
+import { sanitizeManuscriptPosition, sanitizeWorkManuscriptPositions } from '../services/ImmersiveManuscriptManager';
+import { sanitizeMobileAuxPanelState, sanitizeMobileCutoutOffset } from '../services/MobileImmersivePanelGeometry';
+import { sanitizeMobileDashboardItems } from '../services/MobileDashboardStats';
 
 /**
  * 验证规则接口（支持嵌套路径）
@@ -24,7 +28,7 @@ interface ValidationRule {
  * 需要保留的旧数据键（不属于 AccurateCountSettings 但需要保留用于兼容）
  */
 const STALE_KEYS = new Set([
-	'cacheData', 'dailyHistory', 'openNotes',
+	'cacheData', 'dailyHistory', 'openNotes', 'enableMobileFocusTimer',
 	...FLAT_OBS_KEYS, ...FLAT_IMMERSIVE_KEYS
 ]);
 
@@ -93,6 +97,18 @@ export class SettingsManager {
 				min: String(VALIDATION_RULES.IMMERSIVE_POMODORO_INTERVAL.min),
 				max: String(VALIDATION_RULES.IMMERSIVE_POMODORO_INTERVAL.max)
 			})
+		},
+		{
+			path: 'immersive.mobileCutoutLeftOffset',
+			validate: (offset) => {
+				const val = Number(offset);
+				return Number.isFinite(val) && val >= VALIDATION_RULES.IMMERSIVE_MOBILE_CUTOUT_OFFSET.min && val <= VALIDATION_RULES.IMMERSIVE_MOBILE_CUTOUT_OFFSET.max;
+			},
+			errorMessage: t('validation.range', {
+				fieldName: t('setting.immersive-mobile-cutout-offset'),
+				min: String(VALIDATION_RULES.IMMERSIVE_MOBILE_CUTOUT_OFFSET.min),
+				max: String(VALIDATION_RULES.IMMERSIVE_MOBILE_CUTOUT_OFFSET.max)
+			})
 		}
 	];
 
@@ -115,7 +131,7 @@ export class SettingsManager {
 			},
 			onError: (error) => {
 				Logger.error('[SettingsManager] 保存数据失败:', error);
-				new Notice(t('notice.save-settings-failed'));
+				showPluginNotice(t('notice.save-settings-failed'));
 			}
 		});
 	}
@@ -185,7 +201,7 @@ export class SettingsManager {
 			return this.settings;
 		} catch (error) {
 			Logger.error('[SettingsManager] 加载设置失败:', error);
-			new Notice(t('notice.load-settings-failed'));
+			showPluginNotice(t('notice.load-settings-failed'));
 			this.settings = this.mergeSettings({});
 			return this.settings;
 		}
@@ -316,6 +332,8 @@ export class SettingsManager {
 		const migrated = this.deepMerge(this.defaultSettings as unknown as Record<string, unknown>, settings as unknown as Record<string, unknown>) as unknown as AccurateCountSettings;
 
 		migrated.loreTemplateHistory = normalizeLoreTemplateHistory(migrated.loreTemplateHistory);
+		migrated.workbenchSearchHistory = sanitizeWorkbenchSearchHistory(migrated.workbenchSearchHistory);
+		migrated.showNotices = migrated.showNotices === true;
 
 		if (oldData && typeof oldData === 'object' && 'ranking' in oldData) {
 			const oldRanking = (oldData as Record<string, unknown>).ranking;
@@ -399,6 +417,21 @@ export class SettingsManager {
 						.filter(slot => slot !== 'webnovel-workbench');
 				}
 			}
+
+			migrated.immersive.manuscriptModeEnabled = Boolean(migrated.immersive.manuscriptModeEnabled);
+			const sanitizedLast = sanitizeManuscriptPosition(migrated.immersive.lastManuscriptPosition);
+			if (sanitizedLast) {
+				migrated.immersive.lastManuscriptPosition = sanitizedLast;
+			} else {
+				delete migrated.immersive.lastManuscriptPosition;
+			}
+			migrated.immersive.workManuscriptPositions = sanitizeWorkManuscriptPositions(migrated.immersive.workManuscriptPositions);
+			migrated.immersive.mobileAuxPanel = sanitizeMobileAuxPanelState(migrated.immersive.mobileAuxPanel);
+			migrated.immersive.mobileDashboardItems = sanitizeMobileDashboardItems(migrated.immersive.mobileDashboardItems);
+			if (typeof migrated.immersive.mobileCutoutAvoidance !== 'boolean') {
+				migrated.immersive.mobileCutoutAvoidance = false;
+			}
+			migrated.immersive.mobileCutoutLeftOffset = sanitizeMobileCutoutOffset(migrated.immersive.mobileCutoutLeftOffset);
 		}
 
 		if (oldData && typeof oldData === 'object') {

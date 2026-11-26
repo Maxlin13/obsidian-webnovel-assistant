@@ -13,6 +13,10 @@ export interface CurrentBookContextPlugin extends FindBookRootPlugin {
 	homepageManager?: Pick<HomepageManager, 'getNovelFolders'> & {
 		getHomepageFilePath?: () => string;
 	};
+	immersiveModeManager?: {
+		isMobileDataIsolationActive: () => boolean;
+		getDataScopedMainFile: () => TFile | null;
+	};
 }
 
 export interface CurrentBookContextOptions {
@@ -83,7 +87,7 @@ export function findBookRoot(app: App, plugin: FindBookRootPlugin, file: TFile |
 	if (workspaceFolders.length > 0) {
 		const isFileInWorkspace = workspaceFolders.some(ws => {
 			const normWs = ws.replace(/^\/+|\/+$/g, '');
-			return folder.path === normWs || folder.path.startsWith(normWs + '/');
+			return !normWs || folder.path === normWs || folder.path.startsWith(normWs + '/');
 		});
 		// 工作区之外的文件一律不当作作品处理！
 		if (!isFileInWorkspace) {
@@ -206,6 +210,17 @@ export function getCurrentBookContext(
 	plugin: CurrentBookContextPlugin,
 	options?: CurrentBookContextOptions
 ): string | null {
+	const imm = plugin.immersiveModeManager;
+	if (imm?.isMobileDataIsolationActive()) {
+		const mainFile = imm?.getDataScopedMainFile() ?? null;
+		if (!mainFile) return null;
+		const homepagePath = plugin.homepageManager?.getHomepageFilePath?.();
+		const isHomepage = (homepagePath && mainFile.path === homepagePath) || mainFile.name === '创作主页.md';
+		if (isHomepage) return null;
+		const bookPath = findBookRoot(app, plugin, mainFile, true);
+		return bookPath || null;
+	}
+
 	if (options?.fallback === false) {
 		const activeMarkdown = app.workspace.getActiveViewOfType(MarkdownView);
 		if (activeMarkdown?.file) {

@@ -174,6 +174,17 @@ describe('EditorTracker', () => {
 		expect(mockPlugin.refreshStatusViews).toHaveBeenCalled();
 	});
 
+	it('renders the startup status once when the chapter baseline is cached', async () => {
+		const file = new TFile('01.md', 'Fiction/01.md');
+		mockApp.workspace.getActiveViewOfType.mockReturnValue({ file, getViewData: () => 'fictional chapter' });
+		mockPlugin.cacheManager.isEligibleForWordCount.mockReturnValue(true);
+		mockPlugin.cacheManager.getFileCache.mockReturnValue(2);
+		const tracker = new EditorTracker(mockApp, mockPlugin);
+		await tracker.handleFileChange(true);
+		expect(mockPlugin.calculateAccurateWords).toHaveBeenCalledExactlyOnceWith('fictional chapter');
+		expect(mockApp.vault.cachedRead).not.toHaveBeenCalled();
+	});
+
 	describe('In-flight cachedRead race conditions & stale baseline invalidation', () => {
 		it('A=100 uncached, open B=1000 cached in same view, resolve A: B stays 1000 and next +1 records +1 (not +901)', async () => {
 			const fileA = new TFile('A.md', 'Novel/A.md');
@@ -385,6 +396,276 @@ describe('EditorTracker', () => {
 			await pendingA;
 
 			expect(mockPlugin.cacheManager.updateFileCache).not.toHaveBeenCalled();
+		});
+	});
+
+	describe('Chapter split statistics', () => {
+		const full = 'a'.repeat(500);
+		const shortened = 'a'.repeat(260);
+		let tracker: EditorTracker;
+
+		beforeEach(() => {
+			mockPlugin.lastFileWords = 500;
+			mockPlugin.calculateAccurateWords.mockImplementation((text: string) => text.length);
+			tracker = new EditorTracker(mockApp, mockPlugin);
+		});
+
+		it('keeps writing totals unchanged when the deferred edit runs before navigation', () => {
+			tracker.handleStructuralEdit(testFile, full, shortened);
+			expect(mockPlugin.cacheManager.updateFileCache).toHaveBeenCalledWith(testFile, 260, mockApp.vault);
+
+			mockView.getViewData.mockReturnValue(shortened);
+			tracker.handleEditorChange();
+			expect(mockApp.workspace.trigger).not.toHaveBeenCalled();
+			expect(mockPlugin.lastFileWords).toBe(260);
+		});
+
+		it('uses the shortened source baseline after a fast switch to the target and back', async () => {
+			const target = new TFile('B.md', 'Novel/B.md');
+			const cachedWords = new Map([[testFile.path, 500], [target.path, 240]]);
+			mockPlugin.cacheManager.getFileCache.mockImplementation((path: string) => cachedWords.get(path) ?? null);
+			mockPlugin.cacheManager.updateFileCache.mockImplementation((file: TFile, count: number) => {
+				cachedWords.set(file.path, count);
+			});
+
+			tracker.handleStructuralEdit(testFile, full, shortened);
+			mockView.file = target;
+			mockView.getViewData.mockReturnValue('b'.repeat(240));
+			await tracker.handleFileChange();
+			mockView.file = testFile;
+			mockView.getViewData.mockReturnValue(shortened);
+			await tracker.handleFileChange();
+
+			mockView.getViewData.mockReturnValue(shortened + 'a');
+			tracker.handleEditorChange();
+			expect(mockApp.workspace.trigger).toHaveBeenCalledExactlyOnceWith(
+				'webnovel:editor-word-count-updated', testFile, 1
+			);
+		});
+
+		it.each([10, -10])('keeps a pending real edit of %i words exactly once', (delta) => {
+			const edited = 'a'.repeat(500 + delta);
+			const cut = 'a'.repeat(260 + delta);
+			tracker.handleStructuralEdit(testFile, edited, cut);
+
+			mockView.getViewData.mockReturnValue(cut);
+			tracker.handleEditorChange();
+			expect(mockApp.workspace.trigger).toHaveBeenCalledExactlyOnceWith(
+				'webnovel:editor-word-count-updated', testFile, delta
+			);
+		});
+
+		it('restores the cache after a save failure without recording the restored suffix', () => {
+			tracker.handleStructuralEdit(testFile, full, shortened);
+			mockView.getViewData.mockReturnValue(shortened);
+			tracker.handleEditorChange();
+
+			tracker.handleStructuralEdit(testFile, shortened, full);
+			expect(mockPlugin.lastFileWords).toBe(500);
+			expect(mockPlugin.cacheManager.updateFileCache).toHaveBeenLastCalledWith(testFile, 500, mockApp.vault);
+
+			mockView.getViewData.mockReturnValue(full);
+			tracker.handleEditorChange();
+			expect(mockApp.workspace.trigger).not.toHaveBeenCalled();
+		});
+
+		it('counts real deletion and typing after the cut while saving is pending', () => {
+			tracker.handleStructuralEdit(testFile, full, shortened);
+			mockView.getViewData.mockReturnValue(shortened.slice(10));
+			tracker.handleEditorChange();
+			mockView.getViewData.mockReturnValue(shortened + 'a'.repeat(5));
+			tracker.handleEditorChange();
+			expect(mockApp.workspace.trigger.mock.calls).toEqual([
+				['webnovel:editor-word-count-updated', testFile, -10],
+				['webnovel:editor-word-count-updated', testFile, 15]
+			]);
+		});
+
+		it.each([true, false])('rejects a stale source read while another chapter supplies the baseline (focused: %s)', async (focused) => {
+			let finishRead!: (text: string) => void;
+			mockApp.vault.cachedRead.mockReturnValue(new Promise<string>(resolve => { finishRead = resolve; }));
+			mockPlugin.cacheManager.getFileCache.mockReturnValue(null);
+			mockPlugin.lastFilePath = 'Novel/Other.md';
+			const pendingRead = tracker.handleFileChange();
+			if (!focused) mockApp.workspace.getActiveViewOfType.mockReturnValue(null);
+
+			tracker.handleStructuralEdit(testFile, full, shortened);
+			finishRead(full);
+			await pendingRead;
+
+			expect(mockApp.workspace.trigger).not.toHaveBeenCalled();
+			expect(mockPlugin.cacheManager.updateFileCache).toHaveBeenCalledExactlyOnceWith(testFile, 260, mockApp.vault);
+			expect(mockPlugin.lastFilePath).toBe(focused ? testFile.path : 'Novel/Other.md');
+			expect(mockPlugin.lastFileWords).toBe(focused ? 260 : 500);
+		});
+
+		it.each([true, false])('preserves the pending read for a different chapter (source tracked: %s)', async (sourceTracked) => {
+			let finishRead!: (text: string) => void;
+			mockApp.vault.cachedRead.mockReturnValue(new Promise<string>(resolve => { finishRead = resolve; }));
+			mockPlugin.cacheManager.getFileCache.mockReturnValue(null);
+			const activeFile = new TFile('Other.md', 'Novel/Other.md');
+			if (!sourceTracked) mockPlugin.lastFilePath = activeFile.path;
+			mockView.file = activeFile;
+			const pendingRead = tracker.handleFileChange();
+
+			tracker.handleStructuralEdit(testFile, full, shortened);
+			expect(mockPlugin.lastFilePath).toBe(sourceTracked ? testFile.path : activeFile.path);
+			finishRead('b'.repeat(300));
+			await pendingRead;
+
+			expect(mockApp.workspace.trigger).not.toHaveBeenCalled();
+			expect(mockPlugin.lastFilePath).toBe(activeFile.path);
+			expect(mockPlugin.lastFileWords).toBe(300);
+		});
+
+		it('initializes an unknown baseline without creating writing history', () => {
+			mockPlugin.lastFilePath = '';
+			mockPlugin.lastFileWords = 0;
+			tracker.handleStructuralEdit(testFile, full, shortened);
+
+			expect(mockApp.workspace.trigger).not.toHaveBeenCalled();
+			expect(mockPlugin.lastFilePath).toBe(testFile.path);
+			expect(mockPlugin.lastFileWords).toBe(260);
+		});
+
+		it('does not add words or populate the cache for an excluded source', () => {
+			mockPlugin.cacheManager.isEligibleForWordCount.mockReturnValue(false);
+			mockPlugin.cacheManager.isEligibleForTotalWordCount.mockReturnValue(false);
+			tracker.handleStructuralEdit(testFile, full + 'a', shortened + 'a');
+
+			expect(mockApp.workspace.trigger).not.toHaveBeenCalled();
+			expect(mockPlugin.cacheManager.updateFileCache).not.toHaveBeenCalled();
+			expect(mockPlugin.lastFileWords).toBe(0);
+		});
+	});
+
+	describe('Mobile immersive main/reference isolation', () => {
+		it('ignores reference edits (including same file path as main) and still tracks background main edits while reference is active', async () => {
+			const mainFile = new TFile('Chapter1.md', 'Novel/Chapter1.md');
+			const refOtherFile = new TFile('Outline.md', 'Novel/Outline.md');
+			const mainEditor = { id: 'main-editor' };
+			const refEditor = { id: 'ref-editor' };
+			const mainLeaf = { id: 'main-leaf' };
+			const refLeaf = { id: 'ref-leaf' };
+
+			const mainView = {
+				leaf: mainLeaf,
+				file: mainFile,
+				editor: mainEditor,
+				getViewData: vi.fn().mockReturnValue('main text updated')
+			};
+			const refViewSamePath = {
+				leaf: refLeaf,
+				file: mainFile,
+				editor: refEditor,
+				getViewData: vi.fn().mockReturnValue('reference same-file edited content much longer')
+			};
+			const refViewOtherPath = {
+				leaf: refLeaf,
+				file: refOtherFile,
+				editor: refEditor,
+				getViewData: vi.fn().mockReturnValue('reference other file content')
+			};
+
+			// Reference is currently the active view in Obsidian
+			mockApp.workspace.getActiveViewOfType.mockReturnValue(refViewSamePath);
+			mockPlugin.lastFilePath = mainFile.path;
+			mockPlugin.lastFileWords = 10;
+			mockPlugin.calculateAccurateWords.mockImplementation((text: string) => text.length);
+			mockPlugin.immersiveModeManager = {
+				isMobileDataIsolationActive: () => true,
+				getActiveSessionMainLeaf: () => mainLeaf,
+				getDataScopedMainView: () => mainView,
+				refreshMobileTopBar: vi.fn(),
+				getDataScopedMainFile: () => mainFile,
+				isMainEditorOrigin: (info: unknown, editor?: unknown) =>
+					info === mainView || editor === mainEditor || (info as { leaf?: unknown })?.leaf === mainLeaf
+			};
+
+			const tracker = new EditorTracker(mockApp, mockPlugin);
+
+			// 1. Reference edit on SAME path as main must NOT emit delta or alter baseline
+			tracker.handleEditorChange({ editor: refEditor, info: refViewSamePath } as never);
+			expect(mockApp.workspace.trigger).not.toHaveBeenCalled();
+			expect(mockPlugin.lastFileWords).toBe(10);
+
+			// 2. Reference focus / file change must NOT rebind lastFilePath to reference other file
+			mockApp.workspace.getActiveViewOfType.mockReturnValue(refViewOtherPath);
+			mockPlugin.cacheManager.getFileCache.mockImplementation((p: string) => p === mainFile.path ? 10 : 999);
+			await tracker.handleFileChange();
+			expect(mockPlugin.lastFilePath).toBe(mainFile.path);
+			expect(mockPlugin.lastFileWords).toBe(10);
+
+			// 3. Background main edit while reference is active MUST emit delta from mainView
+			tracker.handleEditorChange({ editor: mainEditor, info: mainView } as never);
+			expect(mockApp.workspace.trigger).toHaveBeenCalledWith(
+				'webnovel:editor-word-count-updated',
+				mainFile,
+				'main text updated'.length - 10
+			);
+			expect(mockPlugin.lastFileWords).toBe('main text updated'.length);
+		});
+
+		it('maintains main-bound tracking during mobile exit teardown while isMobileImmersiveSessionActive is false and isMobileDataIsolationActive is true', async () => {
+			const mainFile = new TFile('Ch1.md', 'Novel/Ch1.md');
+			const refFile = new TFile('Ref1.md', 'Novel/Ref1.md');
+			const mainEditor = { id: 'main-ed-exit' };
+			const refEditor = { id: 'ref-ed-exit' };
+			const mainLeaf = { id: 'main-leaf-exit' };
+			const refLeaf = { id: 'ref-leaf-exit' };
+			const mainView = {
+				leaf: mainLeaf,
+				file: mainFile,
+				editor: mainEditor,
+				getViewData: vi.fn().mockReturnValue('main debounced edit!')
+			};
+			const refView = {
+				leaf: refLeaf,
+				file: refFile,
+				editor: refEditor,
+				getViewData: vi.fn().mockReturnValue('late reference edit while exiting teardown')
+			};
+
+			// Reference is still the active view during awaited exit teardown
+			mockApp.workspace.getActiveViewOfType.mockReturnValue(refView);
+			mockPlugin.lastFilePath = mainFile.path;
+			mockPlugin.lastFileWords = 10;
+			mockPlugin.calculateAccurateWords.mockImplementation((text: string) => text.length);
+			mockPlugin.immersiveModeManager = {
+				isMobileImmersiveSessionActive: () => false,
+				isMobileDataIsolationActive: () => true,
+				getActiveSessionMainLeaf: () => null,
+				getActiveSessionMainView: () => null,
+				getActiveSessionMainFile: () => null,
+				getDataScopedMainLeaf: () => mainLeaf,
+				getDataScopedMainView: () => mainView,
+				refreshMobileTopBar: vi.fn(),
+				getDataScopedMainFile: () => mainFile,
+				isMainEditorOrigin: (info: unknown, editor?: unknown) =>
+					info === mainView || editor === mainEditor || (info as { leaf?: unknown })?.leaf === mainLeaf
+			};
+
+			const tracker = new EditorTracker(mockApp, mockPlugin);
+
+			// Late reference edit during exit must be ignored
+			tracker.handleEditorChange({ editor: refEditor, info: refView } as never);
+			expect(mockApp.workspace.trigger).not.toHaveBeenCalled();
+			expect(mockPlugin.lastFileWords).toBe(10);
+
+			// Late file-change while reference is still active must NOT rebind to refFile
+			mockPlugin.cacheManager.getFileCache.mockImplementation((p: string) => p === mainFile.path ? 10 : 777);
+			await tracker.handleFileChange();
+			expect(mockPlugin.lastFilePath).toBe(mainFile.path);
+			expect(mockPlugin.lastFileWords).toBe(10);
+
+			// Pending debounced MAIN edit firing during exit still tracks MAIN words
+			tracker.handleEditorChange({ editor: mainEditor, info: mainView } as never);
+			expect(mockApp.workspace.trigger).toHaveBeenCalledWith(
+				'webnovel:editor-word-count-updated',
+				mainFile,
+				'main debounced edit!'.length - 10
+			);
+			expect(mockPlugin.lastFileWords).toBe('main debounced edit!'.length);
 		});
 	});
 });

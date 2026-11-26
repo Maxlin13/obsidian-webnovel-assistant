@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { setLocale } from '../src/i18n';
 import {
 	extractLoreSections,
 	matchesWorkbenchFilter,
@@ -9,6 +10,48 @@ import {
 } from '../src/services/WorkbenchFilterIndex';
 
 describe('WorkbenchFilterIndex helpers', () => {
+	it.each([
+		['zh-CN', 'draft', '草稿'],
+		['zh-CN', 'Final', '已完稿'],
+		['zh-TW', 'outline', '大綱'],
+		['en', '草稿', 'draft'],
+		['zh-CN', 'unwritten', '待写'],
+		['zh-CN', '待寫', 'unwritten'],
+		['zh-CN', '待核对', '待核对']
+	])('matches stored and displayed chapter status (%s, %s)', async (locale, status, query) => {
+		await setLocale(locale);
+		try {
+			const cachedRead = vi.fn(async () => '');
+			const index = new WorkbenchFilterIndex({ vault: { cachedRead } } as never);
+			const file = { path: 'Fiction/01.md', basename: '01', stat: { mtime: 1 } };
+			expect(await index.filterChapters([file] as never, query, () => '', () => status)).toEqual([file]);
+			expect(cachedRead).not.toHaveBeenCalled();
+		} finally {
+			await setLocale('zh-CN');
+		}
+	});
+
+	it('intersects status with title, synopsis, and body without matching other YAML fields', async () => {
+		const cachedRead = vi.fn(async () => '---\nprivate: hidden-marker\n---\n探查灯塔');
+		const index = new WorkbenchFilterIndex({ vault: { cachedRead } } as never);
+		const file = { path: 'Fiction/01 归航.md', basename: '01 归航', stat: { mtime: 1 } };
+		expect(await index.filterChapters([file] as never, '归航 线索 灯塔 草稿', () => '追寻线索', () => 'draft')).toEqual([file]);
+		expect(await index.filterChapters([file] as never, '归航 已完稿', () => '追寻线索', () => 'draft')).toEqual([]);
+		expect(await index.filterChapters([file] as never, 'hidden-marker', () => '', () => 'draft')).toEqual([]);
+	});
+
+	it.each(['draft', 'final'])('rereads chapter status after asynchronous body reads (initial %s)', async initialStatus => {
+		let finishRead!: (content: string) => void;
+		const cachedRead = vi.fn(() => new Promise<string>(resolve => { finishRead = resolve; }));
+		const index = new WorkbenchFilterIndex({ vault: { cachedRead } } as never);
+		const file = { path: 'Fiction/01.md', basename: '01', stat: { mtime: 1 } };
+		let status = initialStatus;
+		const searching = index.filterChapters([file] as never, '草稿 灯塔', () => '', () => status);
+		status = initialStatus === 'draft' ? 'final' : 'draft';
+		finishRead('灯塔');
+		expect(await searching).toEqual(status === 'draft' ? [file] : []);
+	});
+
 	it('normalizes full-width text and splits whitespace-separated keywords', () => {
 		expect(tokenizeWorkbenchFilter('  林默　Ｄungeon  失踪  ')).toEqual(['林默', 'dungeon', '失踪']);
 	});
@@ -137,8 +180,7 @@ describe('WorkbenchFilterIndex helpers', () => {
 		index.clear();
 		resolveChapterRead('some keyword content');
 		expect(await filterPromise).toEqual(mode === 'chapter' ? [] : new Set());
-		expect(index['chapterContentCache'].size).toBe(0);
-		expect(index['loreSectionCache'].size).toBe(0);
+		expect(index['cache'].size).toBe(0);
 		expect(index['pendingReads'].size).toBe(0);
 	});
 
@@ -159,7 +201,7 @@ describe('WorkbenchFilterIndex helpers', () => {
 		resolveChapterRead('some keyword content');
 		await filterPromise;
 
-		expect(index['chapterContentCache'].size).toBe(0);
+		expect(index['cache'].size).toBe(0);
 		expect(index['pendingReads'].size).toBe(0);
 	});
 
@@ -175,7 +217,7 @@ describe('WorkbenchFilterIndex helpers', () => {
 		resolveChapterRead('outdated content');
 		await filterPromise;
 
-		expect(index['chapterContentCache'].size).toBe(0);
+		expect(index['cache'].size).toBe(0);
 	});
 
 	it('stops old search after generation change without evaluating remaining files', async () => {
@@ -234,8 +276,7 @@ describe('WorkbenchFilterIndex helpers', () => {
 		const resultList = Array.isArray(results) ? results.map((f: { basename: string }) => f.basename) : Array.from(results as Set<string>);
 		expect(resultList).toEqual(expectedResults as readonly string[]);
 		expect(cachedRead).toHaveBeenCalledTimes(0);
-		expect(index['chapterContentCache'].size).toBe(0);
-		expect(index['loreSectionCache'].size).toBe(0);
+		expect(index['cache'].size).toBe(0);
 	});
 
 	it.each(['chapter', 'lore'] as const)('uses current metadata after a delayed body read (%s)', async mode => {
@@ -272,5 +313,139 @@ describe('WorkbenchFilterIndex helpers', () => {
 		expect(cachedRead).toHaveBeenCalledTimes(0);
 		expect(setTimeoutSpy).toHaveBeenCalled();
 		setTimeoutSpy.mockRestore();
+	});
+
+	it('filters chapters with string array tokens without splitting on internal whitespace (phrase match)', async () => {
+		const files = [
+			{ path: '小说/01.md', basename: '第一卷 序幕', stat: { mtime: 1 } },
+			{ path: '小说/02.md', basename: '第一卷 终章', stat: { mtime: 1 } },
+			{ path: '小说/03.md', basename: '第二卷 序幕', stat: { mtime: 1 } }
+		] as never;
+		const index = new WorkbenchFilterIndex({ vault: { cachedRead: vi.fn(async () => '') } } as never);
+
+		// Array token with internal space: must match the full phrase "第一卷 序幕"
+		const result1 = await index.filterChapters(files, ['第一卷 序幕'], () => '');
+		expect(result1.map((f: { basename: string }) => f.basename)).toEqual(['第一卷 序幕']);
+
+		// Multiple array tokens AND together
+		const result2 = await index.filterChapters(files, ['第一卷', '终章'], () => '');
+		expect(result2.map((f: { basename: string }) => f.basename)).toEqual(['第一卷 终章']);
+
+		// Empty array tokens matches all
+		const result3 = await index.filterChapters(files, [], () => '');
+		expect(result3).toHaveLength(3);
+	});
+
+	it('filters lore entries with string array tokens AND-ed together and phrase matching', async () => {
+		const file = { path: '小说/设定.md', basename: '设定', stat: { mtime: 1 } };
+		const entries = [
+			{ file, heading: '林默' },
+			{ file, heading: '顾云 飞' },
+			{ file, heading: '顾云' }
+		] as never;
+		const aliases = new Map([
+			['林默', ['代号 影子']],
+			['顾云 飞', ['小顾']],
+			['顾云', ['老顾']]
+		]);
+		const index = new WorkbenchFilterIndex({ vault: { cachedRead: vi.fn(async () => '') } } as never);
+
+		// Phrase match on alias
+		const result1 = await index.filterLoreEntries(entries, aliases, ['代号 影子']);
+		expect([...result1]).toEqual(['林默']);
+
+		// Phrase match with internal space in heading
+		const result2 = await index.filterLoreEntries(entries, aliases, ['顾云 飞']);
+		expect([...result2]).toEqual(['顾云 飞']);
+
+		// Multiple tokens AND together
+		const result3 = await index.filterLoreEntries(entries, aliases, ['林默', '影子']);
+		expect([...result3]).toEqual(['林默']);
+
+		// Empty tokens matches all
+		const result4 = await index.filterLoreEntries(entries, aliases, []);
+		expect(result4.size).toBe(3);
+	});
+
+	it('bounds aggregate memory and entry count across chapter and lore caches', async () => {
+		const cachedRead = vi.fn(async (file: { path: string }) => file.path.endsWith('lore.md') ? '## H1\n' + 'y'.repeat(450_000) : 'x'.repeat(450_000));
+		const index = new WorkbenchFilterIndex({ vault: { cachedRead } } as never);
+		const files = Array.from({ length: 4 }, (_, i) => ({ path: 'f' + i + '.md', basename: 'f' + i, stat: { mtime: 1 } }));
+		await index.filterChapters(files as never, 'target', () => '');
+		const lore = { path: 'lore.md', basename: 'lore', stat: { mtime: 1 } };
+		await index.filterLoreEntries([{ file: lore, heading: 'H1' }] as never, new Map(), 'target');
+		expect(index['retainedUnits']).toBeLessThanOrEqual(2 * 1024 * 1024);
+		expect(index['cache'].has('chapter:f0.md')).toBe(false);
+		expect(index['cache'].has('chapter:f1.md')).toBe(true);
+		expect(index['cache'].has('lore:lore.md')).toBe(true);
+
+		cachedRead.mockResolvedValue('x');
+		const small = Array.from({ length: 300 }, (_, i) => ({ path: 'small' + i + '.md', basename: 'small' + i, stat: { mtime: 1 } }));
+		await index.filterChapters(small as never, 'target', () => '');
+		expect(index['cache'].size).toBe(256);
+		expect(index['retainedUnits']).toBe(256);
+	});
+
+	it('searches oversized file without retaining it in long-term cache', async () => {
+		const bigContent = 'x'.repeat(300_000) + ' keyword ' + 'y'.repeat(300_000);
+		const cachedRead = vi.fn(async () => bigContent);
+		const index = new WorkbenchFilterIndex({ vault: { cachedRead } } as never);
+
+		const file = { path: 'big.md', basename: 'big', stat: { mtime: 1 } } as never;
+		const results = await index.filterChapters([file], 'keyword', () => '');
+		expect(results).toEqual([file]);
+		// Should NOT be stored in cache
+		expect(index['cache'].has('chapter:big.md')).toBe(false);
+		expect(index['retainedUnits']).toBe(0);
+	});
+
+	it('avoids rereading the same oversized lore file per heading during one search', async () => {
+		const bigLore = [
+			'## H1\n' + 'a'.repeat(200_000),
+			'## H2\n' + 'b'.repeat(200_000),
+			'## H3\n' + 'c'.repeat(200_000)
+		].join('\n');
+		const cachedRead = vi.fn(async () => bigLore);
+		const index = new WorkbenchFilterIndex({ vault: { cachedRead } } as never);
+
+		const file = { path: 'big-lore.md', basename: 'big-lore', stat: { mtime: 1 } } as never;
+		const entries = [
+			{ file, heading: 'H1' },
+			{ file, heading: 'H2' },
+			{ file, heading: 'H3' }
+		] as never[];
+
+		const matched = await index.filterLoreEntries(entries, new Map(), ['target']);
+		expect(matched.size).toBe(0);
+		// Must only read the file once across all 3 headings in that single search!
+		expect(cachedRead).toHaveBeenCalledTimes(1);
+		// And after search ends, it is not retained in long-term cache
+		expect(index['cache'].has('lore:big-lore.md')).toBe(false);
+	});
+
+	it('cancels search early and updates budget on invalidation', async () => {
+		const cachedRead = vi.fn(async (file: { path: string }) => file.path + ' content');
+		const index = new WorkbenchFilterIndex({ vault: { cachedRead } } as never);
+		const files = [
+			{ path: 'f1.md', basename: 'f1', stat: { mtime: 1 } },
+			{ path: 'f2.md', basename: 'f2', stat: { mtime: 1 } }
+		] as never[];
+
+		await index.filterChapters(files, 'content', () => '');
+		const unitsBefore = index['retainedUnits'];
+		expect(unitsBefore).toBeGreaterThan(0);
+		expect(index['cache'].size).toBe(2);
+
+		index.invalidate('f1.md');
+		expect(index['cache'].size).toBe(1);
+		expect(index['retainedUnits']).toBeLessThan(unitsBefore);
+
+		// Early cancellation via isCancelled
+		cachedRead.mockClear();
+		let cancelled = false;
+		const searchPromise = index.filterChapters(files, 'content', () => '', undefined, () => cancelled);
+		cancelled = true;
+		const res = await searchPromise;
+		expect(res).toEqual([]);
 	});
 });

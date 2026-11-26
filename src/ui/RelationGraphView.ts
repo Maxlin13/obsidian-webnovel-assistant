@@ -1,3 +1,4 @@
+import { showPluginNotice } from '../services/PluginNoticeService';
 /**
  * 关系图谱视图 (Relation Graph View)
  *
@@ -18,15 +19,17 @@
  * - 定时器使用 window.requestAnimationFrame 并在 onClose 中清理
  */
 
-import { ItemView, Notice, TFile } from 'obsidian';
+import { ItemView, TFile, type App } from 'obsidian';
 declare class ResizeObserver { constructor(callback: (...args: unknown[]) => void); observe(target: Element): void; disconnect(): void; }
 import type { WorkspaceLeaf } from 'obsidian';
 import type { CharacterManager } from '../services/CharacterManager';
-import type { RelationGraphManager, GraphNode, GraphData, GraphEdge } from '../services/RelationGraphManager';
+import { reconcileGraphData, type RelationGraphManager, type GraphNode, type GraphData, type GraphEdge } from '../services/RelationGraphManager';
 import { ForceLayoutEngine, type LayoutNode, type LayoutEdge } from '../services/ForceLayoutEngine';
 import { GraphRenderer, type GraphRenderState, type ThemeColors } from './components/GraphRenderer';
 import { cleanLoreHeading } from '../services/CharacterManager';
 import { GraphInteractionController } from './components/GraphInteractionController';
+import { GraphHoverAdapter } from './components/GraphHoverAdapter';
+import type { AccurateCountSettings } from '../types/settings';
 import { t } from '../i18n';
 import { smartLocateAndHighlight } from '../utils/leaf';
 
@@ -79,7 +82,16 @@ export interface LayoutData {
 export type RelationGraphCharacterManager = Pick<
 	CharacterManager,
 	'ensureInitialized' | 'getBookPathForFile' | 'getCharacterFile' | 'isLorePath'
->;
+> & Partial<Pick<
+	CharacterManager,
+	| 'getLoreEntriesInFileOrder'
+	| 'toggleLoreImportance'
+	| 'isBorrowedLoreEntry'
+	| 'updateLoreEntry'
+	| 'getLoreSnapshot'
+	| 'findLoreFolder'
+	| 'getAvailableLoreCategories'
+>>;
 
 export type RelationGraphManagerCapability = Pick<
 	RelationGraphManager,
@@ -87,6 +99,8 @@ export type RelationGraphManagerCapability = Pick<
 >;
 
 export interface RelationGraphViewPlugin {
+	app?: App;
+	settings?: Partial<Pick<AccurateCountSettings, 'enableLorePopover' | 'enableMobileLorePopover' | 'lorePopoverCollapse'>>;
 	characterManager: RelationGraphCharacterManager;
 	relationGraphManager: RelationGraphManagerCapability;
 }
@@ -113,6 +127,7 @@ export class RelationGraphView extends ItemView {
 
 	// --- 交互控制器与渲染状态 ---
 	private controller: GraphInteractionController | null = null;
+	private hoverAdapter: GraphHoverAdapter | null = null;
 	private renderState: GraphRenderState = {
 		scale: 1.0,
 		panX: 0,
@@ -174,6 +189,13 @@ export class RelationGraphView extends ItemView {
 		}
 	}
 
+	private resetHoverState(): void {
+		this.hoverAdapter?.cancel();
+		if (this.renderState.hoveredNode !== null) {
+			this.renderState.hoveredNode = null;
+		}
+	}
+
 	private isGraphHidden(): boolean {
 		if (this.isClosed || !this.container || !this.container.isConnected) return true;
 		const doc = this.container.ownerDocument;
@@ -231,6 +253,21 @@ export class RelationGraphView extends ItemView {
 		this.hintEl = this.container.createDiv({ cls: 'wna-relation-graph-hint' });
 		this.hintEl.textContent = t('relation-graph.hint-double-click-node');
 
+		this.hoverAdapter = new GraphHoverAdapter({
+			app: this.plugin.app ?? this.app,
+			canvas: this.canvas,
+			anchorParent: this.container,
+			state: this.renderState,
+			characterManager: this.plugin.characterManager,
+			getSettings: () => ({
+				enableLorePopover: this.plugin.settings?.enableLorePopover,
+				enableMobileLorePopover: this.plugin.settings?.enableMobileLorePopover ?? false,
+				lorePopoverCollapse: this.plugin.settings?.lorePopoverCollapse ?? false
+			}),
+			getBookPath: () => this.bookPath,
+			isHidden: () => this.isGraphHidden()
+		});
+
 		// 绑定交互控制器
 		this.controller = new GraphInteractionController(
 			this.canvas,
@@ -238,6 +275,7 @@ export class RelationGraphView extends ItemView {
 			{
 				requestRender: () => this.requestRender(),
 				onNodeDoubleClick: (node) => {
+					this.resetHoverState();
 					const entry = this.plugin.characterManager.getCharacterFile(this.bookPath, node.id);
 					const targetFile = entry?.file ?? node.file ?? (node.sourcePath ? this.app.vault.getAbstractFileByPath(node.sourcePath) : null);
 					if (targetFile instanceof TFile) {
@@ -254,15 +292,24 @@ export class RelationGraphView extends ItemView {
 							fallbackLine
 						});
 					} else {
-						new Notice(t('relation.character-not-found', { id: node.id }));
+						showPluginNotice(t('relation.character-not-found', { id: node.id }));
 					}
 				},
 				onBackgroundDoubleClick: () => {
+					this.resetHoverState();
 					if (this.renderState.isLocalMode) {
 						this.exitLocalMode();
 					}
 				},
-				onNodeHover: () => {},
+				onNodeHover: (node, e) => {
+					this.hoverAdapter?.handleNodeHover(node, e);
+				},
+				onCanvasMouseLeave: (e) => {
+					this.hoverAdapter?.handleCanvasMouseLeave(e);
+				},
+				onViewportInteraction: () => {
+					this.hoverAdapter?.cancel();
+				},
 				onNodeDragStart: (node) => {
 					if (this.engine) {
 						const layoutNode = this.engine.nodes.find(n => n.id === node.id);
@@ -302,6 +349,9 @@ export class RelationGraphView extends ItemView {
 
 		// 设置 ResizeObserver 监听容器变化
 		this.resizeObserver = new ResizeObserver(() => {
+			if (this.isGraphHidden()) {
+				this.resetHoverState();
+			}
 			this.updateCanvasSize();
 			if (this.engine) {
 				this.engine.resize(this.canvas!.width / DPR, this.canvas!.height / DPR);
@@ -318,6 +368,7 @@ export class RelationGraphView extends ItemView {
 		// 监听容器所属文档的可见性变化（窗口最小化或后台时暂停动画）
 		const onVisibilityChange = () => {
 			if (this.isGraphHidden()) {
+				this.resetHoverState();
 				if (this.animationFrameId) {
 					const win = this.container?.ownerDocument?.defaultView ?? window;
 					win.cancelAnimationFrame(this.animationFrameId);
@@ -399,6 +450,12 @@ export class RelationGraphView extends ItemView {
 		}
 
 		// 清理交互控制器
+		if (this.hoverAdapter) {
+			this.hoverAdapter.dispose();
+			this.hoverAdapter = null;
+		}
+		this.renderState.hoveredNode = null;
+
 		if (this.controller) {
 			this.controller.unbindEvents();
 			this.controller = null;
@@ -442,6 +499,7 @@ export class RelationGraphView extends ItemView {
 	 */
 	public async loadGraphForFile(filePath: string): Promise<void> {
 		this.cancelDebouncedReload();
+		this.resetHoverState();
 		const token = ++this.loadGeneration;
 		this.filePath = filePath;
 
@@ -466,6 +524,12 @@ export class RelationGraphView extends ItemView {
 			return;
 		}
 
+		this.showGraph(data);
+	}
+
+	private showGraph(data: GraphData): void {
+		this.clearEmptyState();
+		this.resetHoverState();
 		this.graphData = data;
 		this.fullGraphData = null;
 		this.renderState.isLocalMode = false;
@@ -489,7 +553,7 @@ export class RelationGraphView extends ItemView {
 		});
 
 		// 构建双向边查找集合
-		this.buildEdgeOffsets();
+		this.buildEdgeOffsets(true);
 
 		// 初始化力导向引擎
 		this.initEngine();
@@ -539,51 +603,69 @@ export class RelationGraphView extends ItemView {
 			return;
 		}
 
-		// 保留现有节点的物理坐标，避免刷新时图谱“爆炸”
-		const oldNodesMap = new Map(this.graphData.nodes.map(n => [n.id, n]));
-		
-		const cx = this.canvas ? this.canvas.width / DPR / 2 : 150;
-		const cy = this.canvas ? this.canvas.height / DPR / 2 : 150;
-		const radius = Math.min(cx, cy) * 0.8;
-
-		newData.nodes.forEach((newNode, i) => {
-			const oldNode = oldNodesMap.get(newNode.id);
-			if (oldNode) {
-				newNode.x = oldNode.x;
-				newNode.y = oldNode.y;
-				newNode.vx = oldNode.vx;
-				newNode.vy = oldNode.vy;
-				newNode.pinned = oldNode.pinned;
-			} else {
-				// 新加入的节点放在外围圆环上，方便引擎自然拉入
-				const angle = (i / newData.nodes.length) * Math.PI * 2;
-				newNode.x = cx + radius * Math.cos(angle);
-				newNode.y = cy + radius * Math.sin(angle);
-				newNode.vx = 0;
-				newNode.vy = 0;
-				newNode.pinned = false;
-			}
-		});
-
-		this.graphData = newData;
-		this.controller?.updateLayout(this.graphData);
-		this.buildEdgeOffsets();
-
-		if (this.engine) {
-			this.engine.updateData(this.graphData.nodes, this.graphData.edges);
-			this.engine.reheat();
-			this.startAnimationLoop();
-		} else {
-			this.initEngine();
-			this.startAnimationLoop(true);
+		if (!this.engine) {
+			this.showGraph(newData);
+			return;
 		}
+
+		const { nodesChanged, edgesChanged, physicsChanged } = reconcileGraphData(
+			this.graphData, newData, this.canvas.width / DPR, this.canvas.height / DPR
+		);
+		if (!nodesChanged && !edgesChanged) return;
+
+		if (nodesChanged) {
+			const nodes = this.graphData.nodes;
+			if (this.renderState.selectedNode && !nodes.includes(this.renderState.selectedNode)) {
+				this.renderState.selectedNode = null;
+			}
+			this.resetHoverState();
+			if (this.renderState.localFocusNode && !nodes.includes(this.renderState.localFocusNode)) {
+				this.renderState.localFocusNode = null;
+				this.renderState.isLocalMode = false;
+				this.fullGraphData = null;
+				this.updateBreadcrumb();
+			}
+			this.controller?.updateLayout(this.graphData);
+		}
+		if (edgesChanged) this.buildEdgeOffsets(true);
+		if (physicsChanged) this.engine.updateData(this.graphData.nodes, this.graphData.edges);
 		this.requestRender();
+	}
+
+	private clearEmptyState(): void {
+		if (this.canvas) {
+			this.canvas.hidden = false;
+		}
+		this.container?.querySelector('.wna-relation-graph-empty')?.remove();
 	}
 
 	/**
 	 * 显示空状态提示（无数据时）
 	 */
 	private showEmptyState(): void {
+		if (this.canvas?.hidden) return;
+		this.resetHoverState();
+		if (this.animationFrameId) {
+			const win = this.container?.ownerDocument?.defaultView ?? window;
+			win.cancelAnimationFrame(this.animationFrameId);
+			this.animationFrameId = 0;
+		}
+		if (this.engine) {
+			this.engine.destroy();
+			this.engine = null;
+		}
+		this.graphData = { nodes: [], edges: [] };
+		this.fullGraphData = null;
+		this.renderState.graphData = this.graphData;
+		this.renderState.isLocalMode = false;
+		this.renderState.localFocusNode = null;
+		this.renderState.selectedNode = null;
+		this.renderState.edgeOffsetMap.clear();
+		this.renderState.edgeDrawModeMap.clear();
+		this.renderState.combinedLabelMap.clear();
+		this.controller?.updateLayout(this.graphData);
+		this.updateBreadcrumb();
+
 		if (!this.container) return;
 		if (this.canvas) {
 			this.canvas.hidden = true;
@@ -616,19 +698,7 @@ export class RelationGraphView extends ItemView {
 		const width = this.canvas.width / DPR;
 		const height = this.canvas.height / DPR;
 
-		// 将 GraphNode 转换为 LayoutNode（接口兼容）
-		const layoutNodes: LayoutNode[] = this.graphData.nodes.map(n => ({
-			id: n.id,
-			x: n.x,
-			y: n.y,
-			vx: n.vx,
-			vy: n.vy,
-			pinned: n.pinned,
-			isProtagonist: n.isProtagonist,
-			nodeType: n.nodeType,
-		}));
-
-		this.engine = new ForceLayoutEngine(layoutNodes, this.graphData.edges, width, height);
+		this.engine = new ForceLayoutEngine(this.graphData.nodes, this.graphData.edges, width, height);
 	}
 
 	/**
@@ -685,9 +755,6 @@ export class RelationGraphView extends ItemView {
 				if (running) physicsRunning = true;
 			}
 
-			// 将引擎计算后的坐标同步回 GraphNode 用于渲染
-			this.syncNodePositions();
-
 			// 渲染
 			const hasActiveFocus = Boolean(this.renderState.hoveredNode || this.renderState.selectedNode);
 			if (physicsRunning || this.needsRender || hasActiveFocus) {
@@ -704,17 +771,6 @@ export class RelationGraphView extends ItemView {
 		};
 
 		this.animationFrameId = win.requestAnimationFrame(loop);
-	}
-
-	/**
-	 * 将引擎中的坐标同步回 GraphNode 数组
-	 */
-	private syncNodePositions(): void {
-		if (!this.engine) return;
-		for (let i = 0; i < this.engine.nodes.length && i < this.graphData.nodes.length; i++) {
-			this.graphData.nodes[i].x = this.engine.nodes[i].x;
-			this.graphData.nodes[i].y = this.engine.nodes[i].y;
-		}
 	}
 
 	// ==========================================
@@ -775,6 +831,7 @@ export class RelationGraphView extends ItemView {
 	private exitLocalMode(): void {
 		if (!this.fullGraphData) return;
 
+		this.resetHoverState();
 		this.renderState.isLocalMode = false;
 		this.renderState.localFocusNode = null;
 		this.graphData = this.fullGraphData;

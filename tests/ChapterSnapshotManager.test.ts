@@ -5,6 +5,7 @@ import { ChapterSnapshotPanel } from '../src/ui/ChapterSnapshotPanel';
 import { ChapterDiffEngine } from '../src/services/ChapterDiffEngine';
 import { MockElement } from './mocks/MockElement';
 import { ChapterSnapshotManager } from '../src/services/ChapterSnapshotManager';
+import { ChapterSnapshotReplayController, getReplayTextChanges, type ReplayState } from '../src/services/ChapterSnapshotReplayController';
 import type { NativeSnapshotService } from '../src/services/NativeSnapshotService';
 import { WritingJourneyBoardRenderer } from '../src/ui/components/WritingJourneyBoardRenderer';
 import type { WritingJourneyEvent } from '../src/types/writingJourney';
@@ -13,12 +14,20 @@ if (typeof window === 'undefined') {
 	(globalThis as unknown as { window: unknown }).window = globalThis;
 }
 
-const { MockTFile, MockMarkdownView } = vi.hoisted(() => {
+const { MockTFile, MockTFolder, MockMarkdownView, MockNotice, MockModal, MockSetting, mockNotices, mockOpenModals } = vi.hoisted(() => {
 	class MockFile {
 		extension = 'md';
 		basename: string;
+		parent: unknown = null;
 		constructor(public name: string, public path: string) {
 			this.basename = name.replace(/\.md$/, '');
+		}
+	}
+	class MockFolder {
+		children: unknown[] = [];
+		constructor(public name: string, public path: string) {}
+		isRoot(): boolean {
+			return this.path === '/' || this.path === '';
 		}
 	}
 	class MockView {
@@ -53,17 +62,118 @@ const { MockTFile, MockMarkdownView } = vi.hoisted(() => {
 			}
 		};
 		getViewData() { return 'editor content'; }
+		save = vi.fn(async () => {});
 		editor = { getValue: () => 'editor content' };
+	}
+	const notices: string[] = [];
+	class NoticeMock {
+		constructor(public message: string) {
+			notices.push(message);
+		}
+	}
+	const openModals: ModalMock[] = [];
+	const createModalEl = (): Record<string, unknown> => {
+		const el: Record<string, unknown> = {
+			classList: { add: vi.fn(), remove: vi.fn(), contains: vi.fn(() => false) },
+			addClass: vi.fn(() => el),
+			removeClass: vi.fn(() => el),
+			setAttribute: vi.fn(),
+			setText: vi.fn(),
+			empty: vi.fn(),
+			appendChild: vi.fn(),
+			remove: vi.fn(),
+			children: [] as unknown[],
+			textContent: '',
+			onclick: null as (() => void) | null
+		};
+		el.createDiv = vi.fn((opts?: { cls?: string; text?: string }) => {
+			const child = createModalEl();
+			if (opts?.text) child.textContent = opts.text;
+			(el.children as unknown[]).push(child);
+			return child;
+		});
+		el.createEl = vi.fn((_tag: string, opts?: { cls?: string; text?: string }) => {
+			const child = createModalEl();
+			if (opts?.cls) child.className = opts.cls;
+			if (opts?.text) child.textContent = opts.text;
+			(el.children as unknown[]).push(child);
+			return child;
+		});
+		el.createSpan = vi.fn((opts?: { cls?: string; text?: string }) => {
+			const child = createModalEl();
+			if (opts?.text) child.textContent = opts.text;
+			(el.children as unknown[]).push(child);
+			return child;
+		});
+		return el;
+	};
+	class ModalMock {
+		app: unknown;
+		containerEl: Record<string, unknown>;
+		modalEl: Record<string, unknown>;
+		contentEl: Record<string, unknown>;
+		constructor(app: unknown) {
+			this.app = app;
+			this.containerEl = {
+				ownerDocument: (app as { workspace?: { containerEl?: { ownerDocument?: Document } } }).workspace?.containerEl?.ownerDocument,
+				parentElement: null
+			};
+			this.modalEl = createModalEl();
+			this.contentEl = createModalEl();
+		}
+		open(): void {
+			openModals.push(this);
+			const self = this as unknown as { onOpen?: () => void };
+			self.onOpen?.();
+		}
+		close(): void {
+			const idx = openModals.indexOf(this);
+			if (idx >= 0) openModals.splice(idx, 1);
+			const self = this as unknown as { onClose?: () => void };
+			self.onClose?.();
+		}
+	}
+	class SettingMock {
+		constructor(public containerEl: unknown) {}
+		setHeading() { return this; }
+		setName(name: string) {
+			(this.containerEl as { createDiv?: (opts?: { text?: string }) => unknown }).createDiv?.({ text: name });
+			return this;
+		}
+		setDesc(desc: string) {
+			(this.containerEl as { createDiv?: (opts?: { text?: string }) => unknown }).createDiv?.({ text: desc });
+			return this;
+		}
+		addButton(cb: (btn: Record<string, unknown>) => void) {
+			const btn: Record<string, unknown> = {
+				setButtonText: vi.fn(() => btn),
+				setCta: vi.fn(() => btn),
+				setWarning: vi.fn(() => btn),
+				onClick: vi.fn(() => btn)
+			};
+			cb(btn);
+			return this;
+		}
 	}
 	return {
 		MockTFile: MockFile,
-		MockMarkdownView: MockView
+		MockTFolder: MockFolder,
+		MockMarkdownView: MockView,
+		MockNotice: NoticeMock,
+		MockModal: ModalMock,
+		MockSetting: SettingMock,
+		mockNotices: notices,
+		mockOpenModals: openModals
 	};
 });
 
 vi.mock('obsidian', () => ({
 	TFile: MockTFile,
+	TFolder: MockTFolder,
 	MarkdownView: MockMarkdownView,
+	Notice: MockNotice,
+	Modal: MockModal,
+	Setting: MockSetting,
 	setIcon: vi.fn()
 }));
 
@@ -95,6 +205,7 @@ describe('ChapterSnapshotManager Regressions', () => {
 					removeClass: vi.fn(),
 					toggleClass: vi.fn(),
 					setText: vi.fn(),
+					setAttribute: vi.fn(),
 					empty: vi.fn(),
 					createDiv: vi.fn(() => el),
 					createSpan: vi.fn(() => el),
@@ -1026,6 +1137,10 @@ describe('snapshot diff navigation and compact display regressions', () => {
 				createDiv: vi.fn(() => {
 					const child = createMockEl('div');
 					children.push(child);
+					(child as unknown as { remove: () => void }).remove = vi.fn(() => {
+						const idx = children.indexOf(child);
+						if (idx !== -1) children.splice(idx, 1);
+					});
 					return child;
 				}),
 				createSpan: vi.fn(() => {
@@ -1042,6 +1157,7 @@ describe('snapshot diff navigation and compact display regressions', () => {
 					children.push(child);
 					return child;
 				}),
+				remove: vi.fn(),
 				insertBefore: vi.fn(),
 				removeChild: vi.fn(),
 				addEventListener: vi.fn(),
@@ -1201,4 +1317,1843 @@ describe('snapshot diff navigation and compact display regressions', () => {
 		}
 	});
 
+	describe('ChapterSnapshotReplayController & Panel Replay Mode', () => {
+		const createMockEl = (tag = 'div'): HTMLElement => {
+			const children: HTMLElement[] = [];
+			const el: Record<string, unknown> = {
+				tagName: tag.toUpperCase(),
+				children,
+				style: {},
+				addClass: vi.fn(),
+				removeClass: vi.fn(),
+				toggleClass: vi.fn(),
+				setCssProps: vi.fn(),
+				setAttribute: vi.fn(),
+				removeAttribute: vi.fn(),
+				setText: vi.fn(),
+				empty: vi.fn(() => {
+					children.length = 0;
+				}),
+				createDiv: vi.fn(() => {
+					const child = createMockEl('div');
+					children.push(child);
+					(child as unknown as { remove: () => void }).remove = vi.fn(() => {
+						const idx = children.indexOf(child);
+						if (idx !== -1) children.splice(idx, 1);
+					});
+					return child;
+				}),
+				createSpan: vi.fn(() => {
+					const child = createMockEl('span');
+					children.push(child);
+					return child;
+				}),
+				createEl: vi.fn((childTag: string) => {
+					const child = createMockEl(childTag);
+					children.push(child);
+					return child;
+				}),
+				appendChild: vi.fn((child: HTMLElement) => {
+					children.push(child);
+					return child;
+				}),
+				remove: vi.fn(),
+				insertBefore: vi.fn(),
+				removeChild: vi.fn(),
+				addEventListener: vi.fn(),
+				removeEventListener: vi.fn(),
+				querySelector: vi.fn(() => null),
+				querySelectorAll: vi.fn(() => []),
+				closest: vi.fn(() => null),
+				getClientRects: vi.fn(() => [{ top: 100, height: 20 }]),
+				getBoundingClientRect: vi.fn(() => ({ top: 100, left: 100, width: 600, height: 400 }))
+			};
+			return el as unknown as HTMLElement;
+		};
+
+		let fakeTimers: {
+			setTimeout: (fn: () => Promise<void> | void, ms: number) => number;
+			clearTimeout: (id: number) => void;
+			advanceBy: (ms: number) => Promise<void>;
+			activeCount: () => number;
+		};
+
+		beforeEach(() => {
+			let timerId = 0;
+			const tasks = new Map<number, { fn: () => Promise<void> | void; triggerAt: number }>();
+			let currentTime = 0;
+
+			fakeTimers = {
+				setTimeout: (fn: () => Promise<void> | void, ms: number) => {
+					const id = ++timerId;
+					tasks.set(id, { fn, triggerAt: currentTime + ms });
+					return id;
+				},
+				clearTimeout: (id: number) => {
+					tasks.delete(id);
+				},
+				advanceBy: async (ms: number) => {
+					const targetTime = currentTime + ms;
+					while (true) {
+						const due = Array.from(tasks.entries())
+							.filter(([, t]) => t.triggerAt <= targetTime)
+							.sort((a, b) => a[1].triggerAt - b[1].triggerAt);
+						if (due.length === 0) break;
+						const [id, t] = due[0];
+						tasks.delete(id);
+						currentTime = t.triggerAt;
+						await t.fn();
+					}
+					currentTime = targetTime;
+				},
+				activeCount: () => tasks.size
+			};
+		});
+
+		it('orders loaded snapshots oldest first with deterministic key tie-break and starts at nonzero first body', async () => {
+			const snapshots = [
+				{ key: 10, path: 'Fictional/Chapter.md', ts: 2000 },
+				{ key: 3, path: 'Fictional/Chapter.md', ts: 1000 },
+				{ key: 7, path: 'Fictional/Chapter.md', ts: 2000 }
+			];
+			const textMap: Record<number, string> = {
+				3: '第一版正文内容',
+				7: '第二版正文修改',
+				10: '第三版正文终稿'
+			};
+			const readCalls: number[] = [];
+			const nativeSvc = {
+				checkStatus: vi.fn(() => ({ status: 'available' as const, deviceId: 'dev-1', dbName: 'db-1' })),
+				readSnapshotByKey: vi.fn(async (key: number) => {
+					readCalls.push(key);
+					return textMap[key] ?? '';
+				})
+			} as unknown as NativeSnapshotService;
+
+			const frames: Array<{ index: number; mode: string; text: string; metaKey: number }> = [];
+			const controller = new ChapterSnapshotReplayController({
+				nativeSnapshotService: nativeSvc,
+				snapshots,
+				getScopeList: () => ({ deviceId: 'dev-1', dbName: 'db-1' }),
+				onFrame: (frame) => {
+					frames.push({ index: frame.index, mode: frame.mode, text: frame.text, metaKey: frame.meta.key });
+				},
+				onStateChange: vi.fn(),
+				onError: vi.fn(),
+				timerWindow: fakeTimers
+			});
+
+			await controller.startReplay();
+
+			// Sorted oldest first: key 3 (1000), key 7 (2000), key 10 (2000, key 7 < 10)
+			expect(controller.snapshots.map(s => s.key)).toEqual([3, 7, 10]);
+			expect(controller.currentIndex).toBe(0);
+			expect(controller.isPlaying).toBe(false);
+			expect(frames.length).toBe(1);
+			expect(frames[0]).toEqual({
+				index: 0,
+				mode: 'first',
+				text: '第一版正文内容',
+				metaKey: 3
+			});
+			expect(readCalls).toEqual([3]);
+
+			controller.destroy();
+		});
+
+		it('advances playback frame-by-frame, auto-stops at last frame, and restarts from first when played at end', async () => {
+			const snapshots = [
+				{ key: 1, path: 'Fictional/Chapter.md', ts: 1000 },
+				{ key: 2, path: 'Fictional/Chapter.md', ts: 2000 },
+				{ key: 3, path: 'Fictional/Chapter.md', ts: 3000 }
+			];
+			const textMap: Record<number, string> = {
+				1: '初始文本内容',
+				2: '初始文本修改后内容',
+				3: '初始文本修改后内容已完成'
+			};
+			const nativeSvc = {
+				checkStatus: vi.fn(() => ({ status: 'available' as const, deviceId: 'dev-1', dbName: 'db-1' })),
+				readSnapshotByKey: vi.fn(async (key: number) => textMap[key] ?? '')
+			} as unknown as NativeSnapshotService;
+
+			const frameModes: string[] = [];
+			const controller = new ChapterSnapshotReplayController({
+				nativeSnapshotService: nativeSvc,
+				snapshots,
+				getScopeList: () => ({ deviceId: 'dev-1', dbName: 'db-1' }),
+				onFrame: (frame) => {
+					frameModes.push(`${frame.index}:${frame.mode}`);
+				},
+				onStateChange: vi.fn(),
+				onError: vi.fn(),
+				timerWindow: fakeTimers
+			});
+
+			await controller.startReplay();
+			expect(controller.currentIndex).toBe(0);
+
+			await controller.play();
+			expect(controller.isPlaying).toBe(true);
+
+			// Tick 1 (2500ms interval): reaches frame 1 transition
+			await fakeTimers.advanceBy(2500);
+			expect(controller.currentIndex).toBe(1);
+
+			// Next tick (2000ms highlight + 500ms remaining): reaches frame 2 transition
+			await fakeTimers.advanceBy(2500);
+			expect(controller.currentIndex).toBe(2);
+
+			// Settle of last frame completes, auto-stops
+			await fakeTimers.advanceBy(2000);
+			expect(controller.isPlaying).toBe(false);
+
+			// Verify all frames actually transitioned AND settled
+			expect(frameModes).toEqual([
+				'0:first',
+				'1:transition',
+				'1:settled',
+				'2:transition',
+				'2:settled'
+			]);
+
+			// Playing from last frame restarts from frame 0
+			await controller.play();
+			expect(controller.isPlaying).toBe(true);
+			expect(controller.currentIndex).toBe(0);
+
+			// Pausing preserves highlights for inspection without advancing or settling.
+			await fakeTimers.advanceBy(2500); // reaches frame 1 transition
+			expect(controller.currentIndex).toBe(1);
+			controller.pause();
+			expect(controller.isPlaying).toBe(false);
+			await fakeTimers.advanceBy(5000);
+			expect(controller.isPlaying).toBe(false);
+			expect(frameModes.at(-1)).toBe('1:transition');
+
+			// Speed change adjusts interval and timer scheduling
+			controller.setSpeed(3);
+			expect(controller.speed).toBe(3);
+			await controller.play();
+			expect(controller.isPlaying).toBe(true);
+			// At speed 3, interval is 833ms: reaches frame 2 transition
+			await fakeTimers.advanceBy(832);
+			expect(controller.currentIndex).toBe(1);
+			await fakeTimers.advanceBy(1);
+			expect(controller.currentIndex).toBe(2);
+
+			controller.destroy();
+		});
+
+		it('pauses playback on stepping or scrubber seeking, and updates speed', async () => {
+			const snapshots = [
+				{ key: 1, path: 'Fictional/Chapter.md', ts: 1000 },
+				{ key: 2, path: 'Fictional/Chapter.md', ts: 2000 },
+				{ key: 3, path: 'Fictional/Chapter.md', ts: 3000 }
+			];
+			const nativeSvc = {
+				checkStatus: vi.fn(() => ({ status: 'available' as const, deviceId: 'dev-1', dbName: 'db-1' })),
+				readSnapshotByKey: vi.fn(async (key: number) => `段落内容 ${key}`)
+			} as unknown as NativeSnapshotService;
+
+			const controller = new ChapterSnapshotReplayController({
+				nativeSnapshotService: nativeSvc,
+				snapshots,
+				getScopeList: () => ({ deviceId: 'dev-1', dbName: 'db-1' }),
+				onFrame: vi.fn(),
+				onStateChange: vi.fn(),
+				onError: vi.fn(),
+				timerWindow: fakeTimers
+			});
+
+			await controller.startReplay();
+			await controller.play();
+			expect(controller.isPlaying).toBe(true);
+
+			// Stepping pauses
+			await controller.step(1);
+			expect(controller.isPlaying).toBe(false);
+			expect(controller.currentIndex).toBe(1);
+
+			// Resume play, then seek pauses
+			await controller.play();
+			expect(controller.isPlaying).toBe(true);
+			await controller.seek(0);
+			expect(controller.isPlaying).toBe(false);
+			expect(controller.currentIndex).toBe(0);
+
+			// Speed change
+			controller.setSpeed(5);
+			expect(controller.speed).toBe(5);
+			await controller.play();
+			await fakeTimers.advanceBy(499);
+			expect(controller.currentIndex).toBe(0);
+			await fakeTimers.advanceBy(1);
+			expect(controller.currentIndex).toBe(1);
+			controller.pause();
+			controller.setSpeed(1);
+			expect(controller.speed).toBe(1);
+
+			controller.destroy();
+		});
+
+		it('disallows playback on single snapshot and handles empty snapshot list gracefully', async () => {
+			const nativeSvc = {
+				checkStatus: vi.fn(() => ({ status: 'available' as const, deviceId: 'dev-1', dbName: 'db-1' })),
+				readSnapshotByKey: vi.fn(async () => '独一版本内容')
+			} as unknown as NativeSnapshotService;
+
+			// Single snapshot
+			const singleController = new ChapterSnapshotReplayController({
+				nativeSnapshotService: nativeSvc,
+				snapshots: [{ key: 1, path: 'Fictional/Chapter.md', ts: 1000 }],
+				getScopeList: () => ({ deviceId: 'dev-1', dbName: 'db-1' }),
+				onFrame: vi.fn(),
+				onStateChange: vi.fn(),
+				onError: vi.fn(),
+				timerWindow: fakeTimers
+			});
+			await singleController.startReplay();
+			expect(singleController.currentIndex).toBe(0);
+			const canPlay = await singleController.play();
+			expect(canPlay).toBe(false);
+			expect(singleController.isPlaying).toBe(false);
+			singleController.destroy();
+
+			// Empty list
+			const emptyController = new ChapterSnapshotReplayController({
+				nativeSnapshotService: nativeSvc,
+				snapshots: [],
+				getScopeList: () => ({ deviceId: 'dev-1', dbName: 'db-1' }),
+				onFrame: vi.fn(),
+				onStateChange: vi.fn(),
+				onError: vi.fn(),
+				timerWindow: fakeTimers
+			});
+			await emptyController.startReplay();
+			expect(emptyController.currentIndex).toBe(-1);
+			expect(await emptyController.play()).toBe(false);
+			emptyController.destroy();
+		});
+
+		it('bounds plaintext cache to at most two adjacent snapshots in memory', async () => {
+			const snapshots = [
+				{ key: 1, path: 'Fictional/Chapter.md', ts: 1000 },
+				{ key: 2, path: 'Fictional/Chapter.md', ts: 2000 },
+				{ key: 3, path: 'Fictional/Chapter.md', ts: 3000 },
+				{ key: 4, path: 'Fictional/Chapter.md', ts: 4000 }
+			];
+			const nativeSvc = {
+				checkStatus: vi.fn(() => ({ status: 'available' as const, deviceId: 'dev-1', dbName: 'db-1' })),
+				readSnapshotByKey: vi.fn(async (key: number) => `正文段落版本 ${key}`)
+			} as unknown as NativeSnapshotService;
+
+			const controller = new ChapterSnapshotReplayController({
+				nativeSnapshotService: nativeSvc,
+				snapshots,
+				getScopeList: () => ({ deviceId: 'dev-1', dbName: 'db-1' }),
+				onFrame: vi.fn(),
+				onStateChange: vi.fn(),
+				onError: vi.fn(),
+				timerWindow: fakeTimers
+			});
+
+			await controller.startReplay();
+			expect(controller.getCacheSize()).toBeLessThanOrEqual(2);
+
+			await controller.step(1);
+			expect(controller.getCacheSize()).toBeLessThanOrEqual(2);
+
+			await controller.step(1);
+			expect(controller.getCacheSize()).toBeLessThanOrEqual(2);
+
+			await controller.seek(0);
+			expect(controller.getCacheSize()).toBeLessThanOrEqual(2);
+
+			controller.destroy();
+			expect(controller.getCacheSize()).toBe(0);
+		});
+
+		it('cancels stale reads on rapid scrubber seeking and only displays latest generation', async () => {
+			const snapshots = [
+				{ key: 1, path: 'Fictional/Chapter.md', ts: 1000 },
+				{ key: 2, path: 'Fictional/Chapter.md', ts: 2000 },
+				{ key: 3, path: 'Fictional/Chapter.md', ts: 3000 }
+			];
+			const delays: Record<number, number> = { 1: 50, 2: 10, 3: 5 };
+			const nativeSvc = {
+				checkStatus: vi.fn(() => ({ status: 'available' as const, deviceId: 'dev-1', dbName: 'db-1' })),
+				readSnapshotByKey: vi.fn(async (key: number) => {
+					await new Promise(r => setTimeout(r, delays[key] ?? 5));
+					return `延迟正文 ${key}`;
+				})
+			} as unknown as NativeSnapshotService;
+
+			const renderedKeys: number[] = [];
+			const controller = new ChapterSnapshotReplayController({
+				nativeSnapshotService: nativeSvc,
+				snapshots,
+				getScopeList: () => ({ deviceId: 'dev-1', dbName: 'db-1' }),
+				onFrame: (frame) => {
+					renderedKeys.push(frame.meta.key);
+				},
+				onStateChange: vi.fn(),
+				onError: vi.fn(),
+				timerWindow: fakeTimers
+			});
+
+			await controller.startReplay();
+			renderedKeys.length = 0;
+
+			// Rapid seeks
+			const p1 = controller.seek(1);
+			const p2 = controller.seek(2);
+			const p0 = controller.seek(0);
+			await Promise.all([p1, p2, p0]);
+
+			// Only the final seek (index 0, key 1) should be rendered last
+			expect(renderedKeys[renderedKeys.length - 1]).toBe(1);
+			expect(controller.currentIndex).toBe(0);
+
+			controller.destroy();
+		});
+
+		it('stops playback and fires localized error on device/db scope mismatch or read error', async () => {
+			const snapshots = [
+				{ key: 1, path: 'Fictional/Chapter.md', ts: 1000 },
+				{ key: 2, path: 'Fictional/Chapter.md', ts: 2000 }
+			];
+			let callCount = 0;
+			const nativeSvc = {
+				checkStatus: vi.fn(() => {
+					callCount++;
+					if (callCount > 2) {
+						return { status: 'available' as const, deviceId: 'foreign-dev', dbName: 'db-1' };
+					}
+					return { status: 'available' as const, deviceId: 'dev-1', dbName: 'db-1' };
+				}),
+				readSnapshotByKey: vi.fn(async (key: number) => `正文内容 ${key}`)
+			} as unknown as NativeSnapshotService;
+
+			const errors: string[] = [];
+			const controller = new ChapterSnapshotReplayController({
+				nativeSnapshotService: nativeSvc,
+				snapshots,
+				getScopeList: () => ({ deviceId: 'dev-1', dbName: 'db-1' }),
+				onFrame: vi.fn(),
+				onStateChange: vi.fn(),
+				onError: (err) => errors.push(err),
+				timerWindow: fakeTimers
+			});
+
+			await controller.startReplay();
+			expect(controller.currentIndex).toBe(0);
+
+			await controller.step(1);
+			expect(errors.length).toBeGreaterThan(0);
+			expect(controller.isPlaying).toBe(false);
+
+			controller.destroy();
+		});
+
+		it('coalesces rapid seeks without concurrent snapshot reads', async () => {
+			let active = 0;
+			let peak = 0;
+			let releaseRead: (() => void) | undefined;
+			const blocked = new Promise<void>(resolve => { releaseRead = resolve; });
+			const svc = {
+				checkStatus: () => ({ status: 'available', deviceId: 'd', dbName: 'b' }),
+				readSnapshotByKey: async (key: number) => {
+					active++;
+					peak = Math.max(peak, active);
+					if (key === 3) await blocked;
+					active--;
+					return `Fictional paragraph ${key}`;
+				}
+			} as unknown as NativeSnapshotService;
+			const controller = new ChapterSnapshotReplayController({
+				nativeSnapshotService: svc,
+				snapshots: [1, 2, 3, 4].map(key => ({ key, ts: key * 1000, path: 'Sample/Part.md' })),
+				getScopeList: () => ({ deviceId: 'd', dbName: 'b' }), timerWindow: fakeTimers
+			});
+			await controller.startReplay();
+			const first = controller.seek(2);
+			const second = controller.seek(3);
+			const last = controller.seek(1);
+			releaseRead?.();
+			await Promise.all([first, second, last]);
+			controller.destroy();
+			expect(peak).toBe(1);
+		});
+
+		it('does not resume after pause during an asynchronous restart from the end', async () => {
+			let blockRestart = false;
+			let releaseRead: (() => void) | undefined;
+			const blocked = new Promise<void>(resolve => { releaseRead = resolve; });
+			const svc = {
+				checkStatus: () => ({ status: 'available', deviceId: 'd', dbName: 'b' }),
+				readSnapshotByKey: async (key: number) => {
+					if (blockRestart && key === 1) await blocked;
+					return `Fictional paragraph ${key}`;
+				}
+			} as unknown as NativeSnapshotService;
+			const controller = new ChapterSnapshotReplayController({
+				nativeSnapshotService: svc,
+				snapshots: [1, 2, 3].map(key => ({ key, ts: key * 1000, path: 'Sample/Part.md' })),
+				getScopeList: () => ({ deviceId: 'd', dbName: 'b' }), timerWindow: fakeTimers
+			});
+			await controller.startReplay();
+			await controller.seek(2);
+			blockRestart = true;
+			const restarting = controller.play();
+			controller.pause();
+			releaseRead?.();
+			await restarting;
+			const playing = controller.isPlaying;
+			const timers = fakeTimers.activeCount();
+			controller.destroy();
+			expect(playing).toBe(false);
+			expect(timers).toBe(0);
+		});
+
+		it('keeps playback stopped when restarting from the end fails', async () => {
+			let fail = false;
+			const svc = {
+				checkStatus: () => ({ status: 'available', deviceId: 'd', dbName: 'b' }),
+				readSnapshotByKey: async (key: number) => {
+					if (fail && key === 1) throw new Error('snapshot.missing-ref');
+					return `Fictional paragraph ${key}`;
+				}
+			} as unknown as NativeSnapshotService;
+			const controller = new ChapterSnapshotReplayController({
+				nativeSnapshotService: svc,
+				snapshots: [1, 2, 3].map(key => ({ key, ts: key * 1000, path: 'Sample/Part.md' })),
+				getScopeList: () => ({ deviceId: 'd', dbName: 'b' }), timerWindow: fakeTimers
+			});
+			await controller.startReplay();
+			await controller.seek(2);
+			fail = true;
+			const started = await controller.play();
+			const playing = controller.isPlaying;
+			const timers = fakeTimers.activeCount();
+			controller.destroy();
+			expect(started).toBe(false);
+			expect(playing).toBe(false);
+			expect(timers).toBe(0);
+		});
+
+		it('rejects a changed database scope before reading snapshot data', async () => {
+			const read = vi.fn(async () => 'Fictional paragraph');
+			const svc = {
+				checkStatus: () => ({ status: 'available', deviceId: 'foreign', dbName: 'b' }),
+				readSnapshotByKey: read
+			} as unknown as NativeSnapshotService;
+			const controller = new ChapterSnapshotReplayController({
+				nativeSnapshotService: svc,
+				snapshots: [{ key: 1, ts: 1000, path: 'Sample/Part.md' }],
+				getScopeList: () => ({ deviceId: 'd', dbName: 'b' }), timerWindow: fakeTimers
+			});
+			await controller.startReplay();
+			const error = controller.error;
+			controller.destroy();
+			expect(error).toBeTruthy();
+			expect(read).not.toHaveBeenCalled();
+		});
+
+		it('keeps transition highlights when paused during its asynchronous read', async () => {
+			let releaseRead: (() => void) | undefined;
+			const blocked = new Promise<void>(resolve => { releaseRead = resolve; });
+			const modes: string[] = [];
+			const svc = {
+				checkStatus: () => ({ status: 'available', deviceId: 'd', dbName: 'b' }),
+				readSnapshotByKey: async (key: number) => {
+					if (key === 2) await blocked;
+					return `Fictional paragraph ${key}`;
+				}
+			} as unknown as NativeSnapshotService;
+			const controller = new ChapterSnapshotReplayController({
+				nativeSnapshotService: svc,
+				snapshots: [1, 2, 3].map(key => ({ key, ts: key * 1000, path: 'Sample/Part.md' })),
+				getScopeList: () => ({ deviceId: 'd', dbName: 'b' }), timerWindow: fakeTimers,
+				onFrame: frame => { modes.push(frame.mode); }
+			});
+			await controller.startReplay();
+			await controller.play();
+			const tick = fakeTimers.advanceBy(2500);
+			controller.pause();
+			releaseRead?.();
+			await tick;
+			await fakeTimers.advanceBy(5000);
+			expect(modes.at(-1)).toBe('transition');
+			expect(controller.isPlaying).toBe(false);
+			expect(controller.currentIndex).toBe(1);
+			expect(fakeTimers.activeCount()).toBe(0);
+			controller.destroy();
+		});
+
+		it('clears a prior error after successfully seeking to a readable version', async () => {
+			const svc = {
+				checkStatus: () => ({ status: 'available', deviceId: 'd', dbName: 'b' }),
+				readSnapshotByKey: async (key: number) => {
+					if (key === 2) throw new Error('expired');
+					return `Fictional paragraph ${key}`;
+				}
+			} as unknown as NativeSnapshotService;
+			const controller = new ChapterSnapshotReplayController({
+				nativeSnapshotService: svc,
+				snapshots: [1, 2, 3, 4].map(key => ({ key, ts: key * 1000, path: 'Sample/Part.md' })),
+				getScopeList: () => ({ deviceId: 'd', dbName: 'b' }), timerWindow: fakeTimers
+			});
+			await controller.startReplay();
+			await controller.seek(1);
+			expect(controller.error).toBeTruthy();
+			await controller.seek(3);
+			expect(controller.error).toBeNull();
+			controller.destroy();
+		});
+
+		it('integrates with ChapterSnapshotPanel: enters replay, suppresses editor refreshes, and restores comparison on exit', async () => {
+			const ownerDoc = {
+				defaultView: {
+					createDiv: vi.fn(() => createMockEl('div')),
+					innerWidth: 1200,
+					innerHeight: 800,
+					addEventListener: vi.fn(),
+					removeEventListener: vi.fn(),
+					setTimeout: vi.fn((cb: () => void) => { cb(); return 1; }),
+					clearTimeout: vi.fn()
+				},
+				createElement: vi.fn(() => createMockEl()),
+				createTextNode: vi.fn((text: string) => Object.assign(new MockElement(), { textContent: text })),
+				body: Object.assign(createMockEl(), { hasClass: () => false }),
+				addEventListener: vi.fn(),
+				removeEventListener: vi.fn()
+			} as unknown as Document;
+
+			const nativeSvc = {
+				getOrCreateDeviceId: vi.fn(() => 'd'),
+				listSnapshotsForPath: vi.fn(async () => [
+					{ key: 1, path: 'Book/Chapter1.md', ts: 1000 },
+					{ key: 2, path: 'Book/Chapter1.md', ts: 2000 }
+				]),
+				readSnapshotByKey: vi.fn(async (key: number) => `历史内容 ${key}`),
+				checkStatus: vi.fn(() => ({ status: 'available' as const, dbName: 'b', deviceId: 'd' }))
+			} as unknown as NativeSnapshotService;
+
+			let editorChangeHandler: ((e: unknown, info: unknown) => void) | null = null;
+			const app = {
+				workspace: {
+					getLeavesOfType: vi.fn(() => []),
+					on: vi.fn((name: string, cb: (...args: unknown[]) => void) => {
+						if (name === 'editor-change') editorChangeHandler = cb;
+						return {};
+					}),
+					offref: vi.fn()
+				},
+				vault: {
+					on: vi.fn(() => ({})),
+					offref: vi.fn(),
+					read: vi.fn(async () => '当前草稿内容')
+				}
+			} as unknown as App;
+
+			const chapterFile = new MockTFile('Chapter1.md', 'Book/Chapter1.md') as unknown as TFile;
+			const panel = new ChapterSnapshotPanel({
+				app,
+				nativeSnapshotService: nativeSvc,
+				ownerDocument: ownerDoc,
+				chapterFile,
+				chapterPath: 'Book/Chapter1.md',
+				chapterTitle: 'Chapter1',
+				onClose: vi.fn()
+			});
+			await panel.readyPromise;
+
+			const panelInternal = panel as unknown as {
+				isReplayActive: boolean;
+				enterReplayMode(): Promise<void>;
+				exitReplayMode(): Promise<void>;
+				replayController: ChapterSnapshotReplayController | null;
+				loadAndRenderDiff: () => Promise<void>;
+				editorDebounceTimer: number | null;
+			};
+
+			const diffSpy = vi.spyOn(panelInternal, 'loadAndRenderDiff');
+
+			// Enter replay mode
+			await panelInternal.enterReplayMode();
+			expect(panelInternal.isReplayActive).toBe(true);
+			expect(panelInternal.replayController).not.toBeNull();
+
+			// Editor change while in replay mode should NOT schedule refresh
+			diffSpy.mockClear();
+			(editorChangeHandler as ((e: unknown, info: unknown) => void) | null)?.({}, { file: chapterFile });
+			expect(panelInternal.editorDebounceTimer).toBeNull();
+			expect(diffSpy).not.toHaveBeenCalled();
+
+			// Exit replay mode restores comparison
+			await panelInternal.exitReplayMode();
+			expect(panelInternal.isReplayActive).toBe(false);
+			expect(panelInternal.replayController).toBeNull();
+			expect(diffSpy).toHaveBeenCalled();
+
+			panel.destroy();
+		});
+
+		it('preserves replay scroll position when transition highlights settle', async () => {
+			const container = Object.assign(createMockEl(), { scrollTop: 120 });
+			container.empty = () => { container.scrollTop = 0; };
+			const panel = Object.create(ChapterSnapshotPanel.prototype) as {
+				onReplayFrame(frame: import('../src/services/ChapterSnapshotReplayController').ReplayFrameData): Promise<void>;
+			};
+			Object.assign(panel, {
+				isReplayActive: true, isDestroyed: false, renderGeneration: 0,
+				diffContainerEl: container, clearNavigation: vi.fn(), updateObservedContentRoot: vi.fn(),
+				doc: { createElement: () => createMockEl(), createTextNode: (text: string) => ({ textContent: text }) }
+			});
+			await panel.onReplayFrame({
+				index: 1, total: 2, meta: { key: 2, ts: 2000, path: 'Sample/Part.md' },
+				mode: 'settled', text: 'Fictional paragraph', cancellationToken: { isCancelled: false }
+			});
+			expect(container.scrollTop).toBe(120);
+		});
+
+		it('compares a scrubbed version against its chronological predecessor and keeps paused highlights visible', async () => {
+			const frames: import('../src/services/ChapterSnapshotReplayController').ReplayFrameData[] = [];
+			const service = {
+				checkStatus: () => ({ status: 'available', deviceId: 'd', dbName: 'b' }),
+				readSnapshotByKey: async (key: number) => `Sample paragraph ${key}`
+			} as unknown as NativeSnapshotService;
+			const controller = new ChapterSnapshotReplayController({
+				nativeSnapshotService: service,
+				snapshots: [1, 2, 3, 4].map(key => ({ key, ts: key * 1000, path: 'Sample/Part.md' })),
+				getScopeList: () => ({ deviceId: 'd', dbName: 'b' }), timerWindow: fakeTimers,
+				onFrame: frame => { frames.push(frame); }
+			});
+			await controller.startReplay();
+			await controller.seek(3);
+			const selected = frames.at(-1);
+			await fakeTimers.advanceBy(10000);
+			const held = frames.at(-1);
+			await controller.step(-1);
+			const backward = frames.at(-1);
+			controller.destroy();
+			expect(selected?.mode).toBe('transition');
+			expect(selected?.previousMeta?.key).toBe(3);
+			expect(held).toBe(selected);
+			expect(backward?.meta.key).toBe(3);
+			expect(backward?.previousMeta?.key).toBe(2);
+		});
+
+		it('keeps automatic transition changes visible long enough to inspect them', async () => {
+			const modes: string[] = [];
+			const service = {
+				checkStatus: () => ({ status: 'available', deviceId: 'd', dbName: 'b' }),
+				readSnapshotByKey: async (key: number) => `Sample paragraph ${key}`
+			} as unknown as NativeSnapshotService;
+			const controller = new ChapterSnapshotReplayController({
+				nativeSnapshotService: service,
+				snapshots: [1, 2, 3].map(key => ({ key, ts: key * 1000, path: 'Sample/Part.md' })),
+				getScopeList: () => ({ deviceId: 'd', dbName: 'b' }), timerWindow: fakeTimers,
+				onFrame: frame => { modes.push(frame.mode); }
+			});
+			await controller.startReplay();
+			await controller.play();
+			await fakeTimers.advanceBy(2500);
+			const selectedIndex = controller.currentIndex;
+			const firstTransition = modes.at(-1);
+			await fakeTimers.advanceBy(600);
+			const mode = modes.at(-1);
+			controller.destroy();
+			expect(selectedIndex).toBe(1);
+			expect(firstTransition).toBe('transition');
+			expect(mode).toBe('transition');
+		});
+
+		it('preserves the literal body line breaks without extra spacing in replay presentation', async () => {
+			const container = Object.assign(new MockElement(), { scrollTop: 0 });
+			const panel = Object.create(ChapterSnapshotPanel.prototype) as {
+				onReplayFrame(frame: import('../src/services/ChapterSnapshotReplayController').ReplayFrameData): Promise<void>;
+			};
+			Object.assign(panel, {
+				isReplayActive: true, isDestroyed: false, renderGeneration: 0,
+				diffContainerEl: container, clearNavigation: vi.fn(), updateObservedContentRoot: vi.fn(),
+				doc: { createElement: () => new MockElement(), createTextNode: (text: string) => Object.assign(new MockElement(), { textContent: text }) }
+			});
+			const body = 'First sample paragraph.\n\nSecond sample paragraph.\n';
+			await panel.onReplayFrame({
+				index: 0, total: 1, meta: { key: 1, ts: 1000, path: 'Sample/Part.md' },
+				mode: 'first', text: '---\nstatus: draft\n---\n' + body, cancellationToken: { isCancelled: false }
+			});
+			const text = (node: MockElement): string => node.textContent + node.children.map(text).join('');
+			expect(text(container)).toBe(body);
+		});
+
+		it('reconstructs the selected body exactly from replay chunks after paragraph and whitespace changes', async () => {
+			const pairs = [
+				['Opening.\n\n', 'Opening.\n\nNew paragraph.\n'],
+				['Opening.\n\nDiscarded paragraph.\n\nEnd.', 'Opening.\n\nEnd.'],
+				['Line one.\r\n\r\nLine two.', 'Line one.\r\nLine two.'],
+				['示例甲😀\n\n示例乙。', '示例甲😀\n\n示例丙。']
+			];
+			for (const [left, right] of pairs) {
+				const result = await ChapterDiffEngine.computeDiff(left, right);
+				const chunks = getReplayTextChanges(result);
+				expect(chunks.filter(chunk => !chunk.removed).map(chunk => chunk.value).join('')).toBe(right);
+			}
+		});
+
+		it.each(['deletion', 'replacement'] as const)('keeps the surviving reading anchor stable after a large %s, including manual scrolling', async kind => {
+			const prefix = 'Opening.\n\n';
+			const removed = 'Discarded sample paragraph. '.repeat(100) + '\n\n';
+			const inserted = kind === 'replacement' ? 'Revised sample paragraph.\n\n' : '';
+			const ending = 'Surviving ending.';
+			const body = prefix + inserted + ending;
+			const container = Object.assign(new MockElement(), { scrollTop: 0, getBoundingClientRect: () => ({ top: 100 }) });
+			const rangeStarts: Array<{ value: string; offset: number }> = [];
+			const panel = Object.create(ChapterSnapshotPanel.prototype) as {
+				onReplayFrame(frame: import('../src/services/ChapterSnapshotReplayController').ReplayFrameData): Promise<void>;
+			};
+			Object.assign(panel, {
+				isReplayActive: true, isDestroyed: false, renderGeneration: 0,
+				diffContainerEl: container, clearNavigation: vi.fn(), updateObservedContentRoot: vi.fn(),
+				doc: {
+					createElement: () => new MockElement(),
+					createTextNode: (text: string) => Object.assign(new MockElement(), { textContent: text }),
+					createRange: () => {
+						let measuredText = '';
+						return {
+							setStart: (node: Text, offset: number) => { measuredText = node.textContent ?? ''; rangeStarts.push({ value: measuredText, offset }); },
+							setEnd: vi.fn(),
+							getClientRects: () => [{ top: 100 + (measuredText === body ? 2200 : 3800) - container.scrollTop, height: 20 }]
+						};
+					}
+				}
+			});
+			const frame: import('../src/services/ChapterSnapshotReplayController').ReplayFrameData = {
+				index: 1, total: 2, meta: { key: 2, ts: 2000, path: 'Sample/Part.md' },
+				mode: 'transition', text: body, cancellationToken: { isCancelled: false },
+				diffResult: { hasDifferences: true, rows: [
+					{ id: 1, type: 'unchanged', leftLines: [prefix], rightLines: [prefix] },
+					{ id: 2, type: kind === 'replacement' ? 'modified' : 'deleted', leftLines: [removed], rightLines: inserted ? [inserted] : [] },
+					{ id: 3, type: 'unchanged', leftLines: [ending], rightLines: [ending] }
+				] }
+			};
+			await panel.onReplayFrame(frame);
+			expect(container.scrollTop).toBe(3760);
+			expect(rangeStarts[0].value).toBe(inserted || removed);
+			container.scrollTop -= 80;
+			const beforeOffset = 100 + 3800 - container.scrollTop;
+			await panel.onReplayFrame({ ...frame, mode: 'settled', diffResult: undefined });
+			expect(100 + 2200 - container.scrollTop).toBe(beforeOffset);
+			expect(container.scrollTop).toBe(2080);
+			expect(rangeStarts.at(-1)).toEqual({ value: body, offset: prefix.length });
+		});
+
+		it('strips YAML, preserves blank lines, and renders empty placeholder when body is empty in whole body replay', async () => {
+			const textNodes: string[] = [];
+			const ownerDoc = {
+				defaultView: {
+					createDiv: vi.fn(() => createMockEl('div')),
+					innerWidth: 1200,
+					innerHeight: 800,
+					addEventListener: vi.fn(),
+					removeEventListener: vi.fn(),
+					setTimeout: vi.fn((cb: () => void) => { cb(); return 1; }),
+					clearTimeout: vi.fn()
+				},
+				createElement: vi.fn(() => createMockEl()),
+				createTextNode: vi.fn((text: string) => {
+					textNodes.push(text);
+					return Object.assign(new MockElement(), { textContent: text });
+				}),
+				body: Object.assign(createMockEl(), { hasClass: () => false }),
+				addEventListener: vi.fn(),
+				removeEventListener: vi.fn()
+			} as unknown as Document;
+
+			const nativeSvc = {
+				getOrCreateDeviceId: vi.fn(() => 'd'),
+				listSnapshotsForPath: vi.fn(async () => [
+					{ key: 1, path: 'Book/Chapter1.md', ts: 1000 }
+				]),
+				readSnapshotByKey: vi.fn(async () => '---\ntitle: Sample\n---\n第一行正文\n\n第三行正文'),
+				checkStatus: vi.fn(() => ({ status: 'available' as const, dbName: 'b', deviceId: 'd' }))
+			} as unknown as NativeSnapshotService;
+
+			const app = {
+				workspace: { getLeavesOfType: vi.fn(() => []), on: vi.fn(() => ({})), offref: vi.fn() },
+				vault: { on: vi.fn(() => ({})), offref: vi.fn(), read: vi.fn(async () => '') }
+			} as unknown as App;
+
+			const chapterFile = new MockTFile('Chapter1.md', 'Book/Chapter1.md') as unknown as TFile;
+			const panel = new ChapterSnapshotPanel({
+				app,
+				nativeSnapshotService: nativeSvc,
+				ownerDocument: ownerDoc,
+				chapterFile,
+				chapterPath: 'Book/Chapter1.md',
+				chapterTitle: 'Chapter1',
+				onClose: vi.fn()
+			});
+			await panel.readyPromise;
+
+			const panelInternal = panel as unknown as {
+				enterReplayMode(): Promise<void>;
+				onReplayFrame(frame: unknown): Promise<void>;
+				diffContainerEl: { empty: () => void; appendChild: (c: unknown) => void };
+			};
+
+			await panelInternal.enterReplayMode();
+
+			// Preserve the source newline sequence, without per-line placeholders.
+			expect(textNodes.join('')).toBe('第一行正文\n\n第三行正文');
+			expect(textNodes.some(t => t.includes('title: Sample'))).toBe(false);
+
+			// Test empty body placeholder
+			textNodes.length = 0;
+			await panelInternal.onReplayFrame({
+				index: 0,
+				total: 1,
+				meta: { key: 1, path: 'Book/Chapter1.md', ts: 1000 },
+				mode: 'settled',
+				text: '---\ntitle: Only Header\n---\n   \n',
+				cancellationToken: { isCancelled: false }
+			});
+			expect(textNodes.length).toBe(0);
+
+			panel.destroy();
+		});
+
+		it('clears comparison plaintext on replay entry and avoids comparison refresh on orientation change, delete, and rebind', async () => {
+			let vaultDeleteHandler: ((file: unknown) => void) | undefined;
+			let compStartHandler: ((e: unknown) => void) | undefined;
+			let compEndHandler: ((e: unknown) => void) | undefined;
+
+			const ownerDoc = {
+				defaultView: {
+					createDiv: vi.fn(() => createMockEl('div')),
+					innerWidth: 1200,
+					innerHeight: 800,
+					addEventListener: vi.fn(),
+					removeEventListener: vi.fn(),
+					setTimeout: vi.fn((cb: () => void) => { cb(); return 1; }),
+					clearTimeout: vi.fn()
+				},
+				createElement: vi.fn(() => createMockEl()),
+				createTextNode: vi.fn((text: string) => Object.assign(new MockElement(), { textContent: text })),
+				body: Object.assign(createMockEl(), { hasClass: () => false }),
+				addEventListener: vi.fn((event: string, cb: (e: unknown) => void) => {
+					if (event === 'compositionstart') compStartHandler = cb;
+					if (event === 'compositionend') compEndHandler = cb;
+				}),
+				removeEventListener: vi.fn()
+			} as unknown as Document;
+
+			const nativeSvc = {
+				getOrCreateDeviceId: vi.fn(() => 'd'),
+				listSnapshotsForPath: vi.fn(async () => [
+					{ key: 1, path: 'Book/Chapter1.md', ts: 1000 },
+					{ key: 2, path: 'Book/Chapter1.md', ts: 2000 }
+				]),
+				readSnapshotByKey: vi.fn(async (key: number) => `历史内容 ${key}`),
+				checkStatus: vi.fn(() => ({ status: 'available' as const, dbName: 'b', deviceId: 'd' }))
+			} as unknown as NativeSnapshotService;
+
+			const app = {
+				workspace: { getLeavesOfType: vi.fn(() => []), on: vi.fn(() => ({})), offref: vi.fn() },
+				vault: {
+					on: vi.fn((event: string, cb: (...args: unknown[]) => void) => {
+						if (event === 'delete') vaultDeleteHandler = cb;
+						return {};
+					}),
+					offref: vi.fn(),
+					read: vi.fn(async () => '当前正文')
+				}
+			} as unknown as App;
+
+			const chapterFile = new MockTFile('Chapter1.md', 'Book/Chapter1.md') as unknown as TFile;
+			const panel = new ChapterSnapshotPanel({
+				app,
+				nativeSnapshotService: nativeSvc,
+				ownerDocument: ownerDoc,
+				chapterFile,
+				chapterPath: 'Book/Chapter1.md',
+				chapterTitle: 'Chapter1',
+				onClose: vi.fn()
+			});
+			await panel.readyPromise;
+
+			const panelInternal = panel as unknown as {
+				leftContent: string;
+				rightContent: string;
+				diffResult: unknown;
+				isReplayActive: boolean;
+				enterReplayMode(): Promise<void>;
+				exitReplayMode(options?: { restoreComparison?: boolean }): Promise<void>;
+				updatePresentationMode(): void;
+				loadAndRenderDiff(): Promise<void>;
+				rebindChapter(file: TFile | null, path: string, title: string): Promise<void>;
+			};
+
+			panelInternal.leftContent = '基准文本';
+			panelInternal.rightContent = '对比文本';
+			panelInternal.diffResult = { rows: [] };
+
+			const diffSpy = vi.spyOn(panelInternal, 'loadAndRenderDiff');
+
+			// Entering replay clears plaintext memory
+			await panelInternal.enterReplayMode();
+			expect(panelInternal.leftContent).toBe('');
+			expect(panelInternal.rightContent).toBe('');
+			expect(panelInternal.diffResult).toBeNull();
+			diffSpy.mockClear();
+
+			// Orientation change / presentation update in replay does not render comparison
+			panelInternal.updatePresentationMode();
+			expect(diffSpy).not.toHaveBeenCalled();
+
+			// Composition events in replay do not schedule editor refresh
+			(compStartHandler as ((e: unknown) => void) | undefined)?.({ target: null });
+			(compEndHandler as ((e: unknown) => void) | undefined)?.({ target: null });
+			expect(diffSpy).not.toHaveBeenCalled();
+
+			// Vault delete during replay preserves replay without loading deleted comparison
+			(vaultDeleteHandler as ((file: unknown) => void) | undefined)?.(chapterFile);
+			expect(panelInternal.isReplayActive).toBe(true);
+			expect(diffSpy).not.toHaveBeenCalled();
+
+			// Rebind stops replay without refreshing old chapter comparison
+			const newFile = new MockTFile('Chapter2.md', 'Book/Chapter2.md') as unknown as TFile;
+			await panelInternal.rebindChapter(newFile, 'Book/Chapter2.md', 'Chapter2');
+			expect(panelInternal.isReplayActive).toBe(false);
+
+			panel.destroy();
+		});
+
+		it('does not append a replay frame whose token is already cancelled', async () => {
+			const ownerDoc = {
+				defaultView: {
+					createDiv: vi.fn(() => createMockEl('div')),
+					innerWidth: 1200,
+					innerHeight: 800,
+					addEventListener: vi.fn(),
+					removeEventListener: vi.fn(),
+					setTimeout: vi.fn((cb: () => void) => { cb(); return 1; }),
+					clearTimeout: vi.fn()
+				},
+				createElement: vi.fn(() => createMockEl()),
+				createTextNode: vi.fn((text: string) => Object.assign(new MockElement(), { textContent: text })),
+				body: Object.assign(createMockEl(), { hasClass: () => false }),
+				addEventListener: vi.fn(),
+				removeEventListener: vi.fn()
+			} as unknown as Document;
+
+			const nativeSvc = {
+				getOrCreateDeviceId: vi.fn(() => 'd'),
+				listSnapshotsForPath: vi.fn(async () => [{ key: 1, path: 'Book/Chapter1.md', ts: 1000 }]),
+				readSnapshotByKey: vi.fn(async () => '历史正文'),
+				checkStatus: vi.fn(() => ({ status: 'available' as const, dbName: 'b', deviceId: 'd' }))
+			} as unknown as NativeSnapshotService;
+
+			const app = {
+				workspace: { getLeavesOfType: vi.fn(() => []), on: vi.fn(() => ({})), offref: vi.fn() },
+				vault: { on: vi.fn(() => ({})), offref: vi.fn(), read: vi.fn(async () => '') }
+			} as unknown as App;
+
+			const chapterFile = new MockTFile('Chapter1.md', 'Book/Chapter1.md') as unknown as TFile;
+			const panel = new ChapterSnapshotPanel({
+				app,
+				nativeSnapshotService: nativeSvc,
+				ownerDocument: ownerDoc,
+				chapterFile,
+				chapterPath: 'Book/Chapter1.md',
+				chapterTitle: 'Chapter1',
+				onClose: vi.fn()
+			});
+			await panel.readyPromise;
+
+			const panelInternal = panel as unknown as {
+				enterReplayMode(): Promise<void>;
+				onReplayFrame(frame: unknown): Promise<void>;
+				diffContainerEl: { empty: () => void; appendChild: (c: unknown) => void };
+			};
+
+			await panelInternal.enterReplayMode();
+
+			const appendSpy = vi.spyOn(panelInternal.diffContainerEl, 'appendChild');
+			appendSpy.mockClear();
+
+			// Cancelled token before commit prevents appendChild
+			await panelInternal.onReplayFrame({
+				index: 0,
+				total: 1,
+				meta: { key: 1, path: 'Book/Chapter1.md', ts: 1000 },
+				mode: 'settled',
+				text: 'Stale chunk content',
+				cancellationToken: { isCancelled: true }
+			});
+			expect(appendSpy).not.toHaveBeenCalled();
+
+			panel.destroy();
+		});
+
+		it('configures accessible attributes on range, speed buttons, and initial button state', async () => {
+			const ownerDoc = {
+				defaultView: {
+					createDiv: vi.fn(() => createMockEl('div')),
+					innerWidth: 1200,
+					innerHeight: 800,
+					addEventListener: vi.fn(),
+					removeEventListener: vi.fn(),
+					setTimeout: vi.fn((cb: () => void) => { cb(); return 1; }),
+					clearTimeout: vi.fn()
+				},
+				createElement: vi.fn(() => createMockEl()),
+				createTextNode: vi.fn((text: string) => Object.assign(new MockElement(), { textContent: text })),
+				body: Object.assign(createMockEl(), { hasClass: () => false }),
+				addEventListener: vi.fn(),
+				removeEventListener: vi.fn()
+			} as unknown as Document;
+
+			const nativeSvc = {
+				getOrCreateDeviceId: vi.fn(() => 'd'),
+				listSnapshotsForPath: vi.fn(async () => []),
+				checkStatus: vi.fn(() => ({ status: 'available' as const, dbName: 'b', deviceId: 'd' }))
+			} as unknown as NativeSnapshotService;
+
+			const app = {
+				workspace: { getLeavesOfType: vi.fn(() => []), on: vi.fn(() => ({})), offref: vi.fn() },
+				vault: { on: vi.fn(() => ({})), offref: vi.fn(), read: vi.fn(async () => '') }
+			} as unknown as App;
+
+			const chapterFile = new MockTFile('Chapter1.md', 'Book/Chapter1.md') as unknown as TFile;
+			const panel = new ChapterSnapshotPanel({
+				app,
+				nativeSnapshotService: nativeSvc,
+				ownerDocument: ownerDoc,
+				chapterFile,
+				chapterPath: 'Book/Chapter1.md',
+				chapterTitle: 'Chapter1',
+				onClose: vi.fn()
+			});
+			await panel.readyPromise;
+
+			const panelInternal = panel as unknown as {
+				replayScrubberEl: { setAttribute: (k: string, v: string) => void };
+				replaySpeedBtns: Array<{ setAttribute: (k: string, v: string) => void }>;
+				replayEntryBtnEl: { disabled: boolean };
+			};
+
+			// Replay entry is disabled when list is empty
+			expect(panelInternal.replayEntryBtnEl.disabled).toBe(true);
+			expect(panelInternal.replayScrubberEl.setAttribute).toHaveBeenCalledWith('aria-label', 'snapshot.replay-position');
+			panelInternal.replaySpeedBtns.forEach((button, index) => {
+				expect(button.setAttribute).toHaveBeenCalledWith('aria-pressed', String(index === 0));
+				expect(button.setAttribute).toHaveBeenCalledWith('aria-label', `${[1, 3, 5][index]}x snapshot.replay-speed`);
+			});
+
+			panel.destroy();
+		});
+	});
+
+	describe('Replay Export & Restore Regressions', () => {
+		const createReplayTestEnv = (options?: {
+			files?: Map<string, { file: TFile; content: string }>;
+			folders?: Set<string>;
+			snapshots?: Map<number, { key: number; path: string; ts: number; data: string }>;
+			deviceId?: string;
+			dbName?: string;
+			views?: Array<InstanceType<typeof MockMarkdownView>>;
+		}) => {
+			mockNotices.length = 0;
+			mockOpenModals.length = 0;
+			const files = options?.files ?? new Map<string, { file: TFile; content: string }>();
+			const folders = options?.folders ?? new Set<string>(['', 'Book']);
+			const snapshots = options?.snapshots ?? new Map<number, { key: number; path: string; ts: number; data: string }>();
+			const views = options?.views ?? [];
+			const scopeState = {
+				deviceId: options?.deviceId ?? 'dev-1',
+				dbName: options?.dbName ?? 'vault-backup',
+				status: 'available' as 'available' | 'disabled' | 'not-ready'
+			};
+			const vaultHandlers = new Map<string, Array<(...args: unknown[]) => void>>();
+
+			const makeEl = (tag = 'div', opts?: { cls?: string; text?: string }): Record<string, unknown> => {
+				const el: Record<string, unknown> = {
+					tagName: tag.toUpperCase(),
+					className: opts?.cls ?? '',
+					textContent: opts?.text ?? '',
+					disabled: false,
+					style: {},
+					children: [] as unknown[],
+					addClass: vi.fn(),
+					removeClass: vi.fn(),
+					toggleClass: vi.fn(),
+					setText: vi.fn((txt: string) => { el.textContent = txt; }),
+					setAttribute: vi.fn(),
+					empty: vi.fn(() => { (el.children as unknown[]).length = 0; }),
+					appendChild: vi.fn((child: unknown) => { (el.children as unknown[]).push(child); return child; }),
+					insertBefore: vi.fn(),
+					remove: vi.fn(),
+					removeChild: vi.fn(),
+					addEventListener: vi.fn(),
+					removeEventListener: vi.fn(),
+					querySelector: vi.fn(() => null),
+					querySelectorAll: vi.fn(() => []),
+					getClientRects: vi.fn(() => [{ top: 100, height: 20 }]),
+					getBoundingClientRect: vi.fn(() => ({ top: 100, left: 100, width: 600, height: 400 })),
+					scrollTo: vi.fn(),
+					scrollTop: 0,
+					onclick: null as (() => void) | null
+				};
+				el.createDiv = vi.fn((o?: string | { cls?: string; text?: string }) => {
+					const child = makeEl('div', typeof o === 'string' ? { cls: o } : o);
+					(el.children as unknown[]).push(child);
+					return child;
+				});
+				el.createSpan = vi.fn((o?: string | { cls?: string; text?: string }) => {
+					const child = makeEl('span', typeof o === 'string' ? { cls: o } : o);
+					(el.children as unknown[]).push(child);
+					return child;
+				});
+				el.createEl = vi.fn((tName: string, o?: { cls?: string; text?: string }) => {
+					const child = makeEl(tName, o);
+					(el.children as unknown[]).push(child);
+					return child;
+				});
+				return el;
+			};
+
+			const ownerDoc = {
+				defaultView: {
+					innerWidth: 1200,
+					innerHeight: 800,
+					addEventListener: vi.fn(),
+					removeEventListener: vi.fn(),
+					setTimeout: vi.fn((cb: () => void) => { cb(); return 1; }),
+					clearTimeout: vi.fn(),
+					focus: vi.fn()
+				},
+				createElement: vi.fn((tName: string) => makeEl(tName)),
+				createTextNode: vi.fn((text: string) => ({ textContent: text })),
+				body: Object.assign(makeEl('body'), { hasClass: () => false }),
+				addEventListener: vi.fn(),
+				removeEventListener: vi.fn()
+			} as unknown as Document;
+
+			const app = {
+				workspace: {
+					containerEl: { ownerDocument: ownerDoc },
+					getActiveViewOfType: vi.fn(() => null),
+					getActiveFile: vi.fn(() => null),
+					getLeavesOfType: vi.fn(() => views.map(v => ({ view: v, containerEl: { ownerDocument: ownerDoc } }))),
+					on: vi.fn(() => ({})),
+					offref: vi.fn()
+				},
+				vault: {
+					getAbstractFileByPath: vi.fn((p: string) => {
+						const entry = files.get(p);
+						if (entry) return entry.file;
+						if (folders.has(p)) {
+							const name = p.split('/').pop() ?? '';
+							return new MockTFolder(name, p);
+						}
+						return null;
+					}),
+					read: vi.fn(async (file: TFile) => {
+						const entry = files.get(file.path);
+						if (!entry) throw new Error(`File not found: ${file.path}`);
+						return entry.content;
+					}),
+					create: vi.fn(async (p: string, data: string) => {
+						if (files.has(p) || folders.has(p)) {
+							throw new Error(`File already exists: ${p}`);
+						}
+						const name = p.split('/').pop() ?? p;
+						const newFile = new MockTFile(name, p) as unknown as TFile;
+						files.set(p, { file: newFile, content: data });
+						return newFile;
+					}),
+					process: vi.fn(async (file: TFile, fn: (data: string) => string) => {
+						const entry = files.get(file.path);
+						if (!entry || entry.file !== file) throw new Error(`Missing file during process: ${file.path}`);
+						const next = fn(entry.content);
+						entry.content = next;
+						return next;
+					}),
+					createFolder: vi.fn(async () => {
+						throw new Error('createFolder must not be called');
+					}),
+					on: vi.fn((event: string, cb: (...args: unknown[]) => void) => {
+						const list = vaultHandlers.get(event) ?? [];
+						list.push(cb);
+						vaultHandlers.set(event, list);
+						return { event, cb };
+					}),
+					offref: vi.fn()
+				}
+			} as unknown as App;
+
+			const nativeSvc = {
+				getOrCreateDeviceId: vi.fn(() => scopeState.deviceId),
+				checkStatus: vi.fn(() => {
+					if (scopeState.status !== 'available') return { status: scopeState.status };
+					return { status: 'available' as const, dbName: scopeState.dbName, deviceId: scopeState.deviceId };
+				}),
+				listSnapshotsForPath: vi.fn(async (p: string) => {
+					return Array.from(snapshots.values())
+						.filter(s => s.path === p)
+						.map(s => ({ key: s.key, path: s.path, ts: s.ts, size: s.data.length }));
+				}),
+				readSnapshot: vi.fn(async (ref: { key: number }) => {
+					const s = snapshots.get(ref.key);
+					if (!s) throw new Error(`Snapshot ${ref.key} not found`);
+					return s.data;
+				}),
+				readSnapshotByKey: vi.fn(async (key: number, expectedPath: string) => {
+					const s = snapshots.get(key);
+					if (!s || s.path !== expectedPath) throw new Error(`Snapshot ${key} mismatch`);
+					return s.data;
+				}),
+				saveSnapshot: vi.fn(async (p: string, data: string) => {
+					const key = Math.max(0, ...Array.from(snapshots.keys())) + 1;
+					const ts = Date.now();
+					snapshots.set(key, { key, path: p, ts, data });
+					return {
+						provider: 'file-recovery' as const,
+						deviceId: scopeState.deviceId,
+						dbName: scopeState.dbName,
+						key,
+						path: p,
+						ts,
+						digest: 'b'.repeat(64)
+					};
+				})
+			} as unknown as NativeSnapshotService;
+
+			const emitVault = (event: string, ...args: unknown[]) => {
+				for (const cb of vaultHandlers.get(event) ?? []) {
+					cb(...args);
+				}
+			};
+
+			return { app, ownerDoc, nativeSvc, files, folders, snapshots, scopeState, views, emitVault };
+		};
+
+		const formatLocalTs = (ts: number): string => {
+			const d = new Date(ts);
+			const pad = (n: number) => String(n).padStart(2, '0');
+			return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`;
+		};
+
+		const clickConfirmOnLatestModal = () => {
+			const modal = mockOpenModals[mockOpenModals.length - 1] as unknown as {
+				onConfirm?: () => void;
+				confirmAction?: () => void;
+				contentEl: { children: Array<{ onclick?: (() => void) | null; children?: Array<{ onclick?: (() => void) | null }> }> };
+			};
+			expect(modal).toBeDefined();
+			const findConfirmBtn = (node: unknown): (() => void) | null => {
+				if (!node || typeof node !== 'object') return null;
+				const rec = node as { className?: string; onclick?: (() => void) | null; children?: unknown[] };
+				if (typeof rec.onclick === 'function' && typeof rec.className === 'string' && rec.className.includes('mod-warning')) {
+					return rec.onclick;
+				}
+				for (const child of rec.children ?? []) {
+					const found = findConfirmBtn(child);
+					if (found) return found;
+				}
+				return null;
+			};
+			const btnClick = findConfirmBtn(modal.contentEl);
+			if (!btnClick) throw new Error('Confirm button not found on Restore modal');
+			btnClick();
+		};
+
+		it('exports full YAML, newlines, and empty bytes using local timestamp + current full chapter name and resolves collisions', async () => {
+			const ts1 = new Date(2026, 4, 3, 9, 5, 7).getTime();
+			const ts2 = new Date(2026, 4, 3, 10, 15, 20).getTime();
+			const yamlContent = '---\ntitle: Fictional\n---\n\nLine 1\r\nLine 2\n';
+			const currentFile = new MockTFile('01 示例章节 标题.md', 'Book/Vol2/01 示例章节 标题.md') as unknown as TFile;
+			const files = new Map<string, { file: TFile; content: string }>([
+				['Book/Vol2/01 示例章节 标题.md', { file: currentFile, content: 'current' }]
+			]);
+			const snapshots = new Map<number, { key: number; path: string; ts: number; data: string }>([
+				[1, { key: 1, path: 'Book/01.md', ts: ts1, data: yamlContent }],
+				[2, { key: 2, path: 'Book/01.md', ts: ts2, data: '' }]
+			]);
+			const env = createReplayTestEnv({
+				files,
+				folders: new Set(['', 'Book', 'Book/Vol2']),
+				snapshots
+			});
+			const events: WritingJourneyEvent[] = [
+				{
+					id: 'ev-rename',
+					type: 'chapter.renamed',
+					timestamp: new Date(ts2 + 1000).toISOString(),
+					oldPath: 'Book/01.md',
+					newPath: 'Book/Vol2/01 示例章节 标题.md',
+					oldTitle: '01',
+					newTitle: '01 示例章节 标题'
+				}
+			];
+
+			const mgr = new ChapterSnapshotManager(env.app, env.nativeSvc);
+			await mgr.openComparison({
+				file: currentFile,
+				chapterPath: 'Book/Vol2/01 示例章节 标题.md',
+				chapterTitle: '01 示例章节 标题',
+				ownerDocument: env.ownerDoc,
+				allJourneyEvents: events
+			});
+			const panel = mgr.getPanel(env.ownerDoc)! as unknown as {
+				enterReplayMode(): Promise<void>;
+				replayExportBtnEl: { disabled: boolean; onclick: (() => void) | null };
+				replayController: { seek(idx: number): Promise<void> };
+			};
+			await panel.enterReplayMode();
+			expect(panel.replayExportBtnEl.disabled).toBe(false);
+
+			// Export frame 0 (YAML + newlines) -> goes to current dir Book/Vol2 with the current complete chapter name
+			panel.replayExportBtnEl.onclick?.();
+			await new Promise(r => globalThis.setTimeout(r, 0));
+			const expectedName1 = `Book/Vol2/${formatLocalTs(ts1)} 01 示例章节 标题.md`;
+			expect(env.files.get(expectedName1)?.content).toBe(yamlContent);
+
+			// Export same frame again -> collision suffix (1)
+			panel.replayExportBtnEl.onclick?.();
+			await new Promise(r => globalThis.setTimeout(r, 0));
+			const expectedName1Dup = `Book/Vol2/${formatLocalTs(ts1)} 01 示例章节 标题 (1).md`;
+			expect(env.files.get(expectedName1Dup)?.content).toBe(yamlContent);
+
+			// Seek to frame 1 (empty content "") -> preserves empty string
+			await panel.replayController.seek(1);
+			panel.replayExportBtnEl.onclick?.();
+			await new Promise(r => globalThis.setTimeout(r, 0));
+			const expectedName2 = `Book/Vol2/${formatLocalTs(ts2)} 01 示例章节 标题.md`;
+			expect(env.files.get(expectedName2)?.content).toBe('');
+
+			// Original file untouched
+			expect(env.files.get('Book/Vol2/01 示例章节 标题.md')?.content).toBe('current');
+			await mgr.destroy();
+		});
+
+		it('exports to historical directory when missing and errors without creating folders or falling back to root if folder missing', async () => {
+			const ts1 = new Date(2026, 2, 1, 8, 0, 0).getTime();
+			const snapshots = new Map<number, { key: number; path: string; ts: number; data: string }>([
+				[1, { key: 1, path: 'MissingBook/Ch1.md', ts: ts1, data: 'hello' }]
+			]);
+			const env = createReplayTestEnv({
+				folders: new Set(['']), // MissingBook does NOT exist
+				snapshots
+			});
+			const mgr = new ChapterSnapshotManager(env.app, env.nativeSvc);
+			await mgr.openComparison({
+				file: null,
+				chapterPath: 'MissingBook/Ch1.md',
+				chapterTitle: 'Ch1',
+				ownerDocument: env.ownerDoc
+			});
+			const panel = mgr.getPanel(env.ownerDoc)! as unknown as {
+				enterReplayMode(): Promise<void>;
+				replayExportBtnEl: { disabled: boolean; onclick: (() => void) | null };
+				replayRestoreBtnEl: { disabled: boolean };
+			};
+			await panel.enterReplayMode();
+			// Lost identity is ambiguous -> Restore disabled, Export allowed
+			expect(panel.replayRestoreBtnEl.disabled).toBe(true);
+			expect(panel.replayExportBtnEl.disabled).toBe(false);
+
+			panel.replayExportBtnEl.onclick?.();
+			await new Promise(r => globalThis.setTimeout(r, 0));
+			expect(env.app.vault.create).not.toHaveBeenCalled();
+			expect(env.app.vault.createFolder).not.toHaveBeenCalled();
+			expect(env.files.size).toBe(0);
+			env.folders.add('MissingBook');
+			panel.replayExportBtnEl.onclick?.();
+			await new Promise(r => globalThis.setTimeout(r, 0));
+			expect(env.files.get(`MissingBook/${formatLocalTs(ts1)} Ch1.md`)?.content).toBe('hello');
+			await mgr.destroy();
+		});
+
+		it('backs up unsaved open editor content before restore and blocks on backup failure or conflicting editors', async () => {
+			const ts1 = new Date(2026, 5, 10, 12, 0, 0).getTime();
+			const targetFile = new MockTFile('Ch1.md', 'Book/Ch1.md') as unknown as TFile;
+			const files = new Map<string, { file: TFile; content: string }>([
+				['Book/Ch1.md', { file: targetFile, content: 'stale disk' }]
+			]);
+			const snapshots = new Map<number, { key: number; path: string; ts: number; data: string }>([
+				[1, { key: 1, path: 'Book/Ch1.md', ts: ts1, data: '---\ntag: v1\n---\nRestored body\n' }]
+			]);
+			const view1 = new MockMarkdownView();
+			view1.file = targetFile;
+			let editorText = 'unsaved editor text';
+			view1.editor = { getValue: () => editorText };
+			view1.getViewData = () => editorText;
+			view1.save = vi.fn(async () => {
+				files.get('Book/Ch1.md')!.content = editorText;
+			});
+
+			const env = createReplayTestEnv({ files, snapshots, views: [view1] });
+			const mgr = new ChapterSnapshotManager(env.app, env.nativeSvc);
+			await mgr.openComparison({
+				file: targetFile,
+				chapterPath: 'Book/Ch1.md',
+				chapterTitle: 'Ch1',
+				ownerDocument: env.ownerDoc
+			});
+			const panel = mgr.getPanel(env.ownerDoc)! as unknown as {
+				enterReplayMode(): Promise<void>;
+				replayRestoreBtnEl: { disabled: boolean; onclick: (() => void) | null };
+			};
+			await panel.enterReplayMode();
+
+			// 1. Backup failure -> no write
+			vi.mocked(env.nativeSvc.saveSnapshot).mockRejectedValueOnce(new Error('idb full'));
+			panel.replayRestoreBtnEl.onclick?.();
+			clickConfirmOnLatestModal();
+			await new Promise(r => globalThis.setTimeout(r, 0));
+			expect(env.app.vault.process).not.toHaveBeenCalled();
+			expect(files.get('Book/Ch1.md')!.content).toBe('unsaved editor text');
+
+			// 2. Successful restore -> view.save() called, unsaved text backed up, then overwritten
+			panel.replayRestoreBtnEl.onclick?.();
+			clickConfirmOnLatestModal();
+			await new Promise(r => globalThis.setTimeout(r, 0));
+			expect(view1.save).toHaveBeenCalled();
+			expect(env.nativeSvc.saveSnapshot).toHaveBeenCalledWith('Book/Ch1.md', 'unsaved editor text');
+			expect(files.get('Book/Ch1.md')!.content).toBe('---\ntag: v1\n---\nRestored body\n');
+
+			// 3. Conflicting open editors -> blocked before backup/write
+			const view2 = new MockMarkdownView();
+			view2.file = targetFile;
+			view2.editor = { getValue: () => 'conflicting text' };
+			view2.getViewData = () => 'conflicting text';
+			env.views.push(view2);
+			vi.mocked(env.app.vault.process).mockClear();
+			vi.mocked(env.nativeSvc.saveSnapshot).mockClear();
+
+			panel.replayRestoreBtnEl.onclick?.();
+			await new Promise(r => globalThis.setTimeout(r, 0));
+			expect(mockOpenModals.length).toBe(0);
+			expect(env.nativeSvc.saveSnapshot).not.toHaveBeenCalled();
+			expect(env.app.vault.process).not.toHaveBeenCalled();
+
+			await mgr.destroy();
+		});
+
+		it.each(['', '---\r\ncategory: sample\r\n---\r\n\r\nRestored line\r\n'])(
+			'restores complete snapshot content including an empty file (%j)', async (content) => {
+				const targetFile = new MockTFile('Draft.md', 'Book/Draft.md') as unknown as TFile;
+				const files = new Map([['Book/Draft.md', { file: targetFile, content: 'current draft' }]]);
+				const snapshots = new Map([[1, { key: 1, path: 'Book/Draft.md', ts: 1000, data: content }]]);
+				const env = createReplayTestEnv({ files, snapshots });
+				const mgr = new ChapterSnapshotManager(env.app, env.nativeSvc);
+				await mgr.openComparison({ file: targetFile, ownerDocument: env.ownerDoc });
+				const panel = mgr.getPanel(env.ownerDoc)!;
+				await panel.enterReplayMode();
+				const action = (panel as unknown as { triggerReplayAction(kind: 'restore'): Promise<void> }).triggerReplayAction('restore');
+				clickConfirmOnLatestModal();
+				await action;
+				expect(env.nativeSvc.saveSnapshot).toHaveBeenCalledWith('Book/Draft.md', 'current draft');
+				expect(files.get('Book/Draft.md')?.content).toBe(content);
+				await mgr.destroy();
+			}
+		);
+
+		it('rejects concurrent disk changes during backup and stale scope during snapshot reads', async () => {
+			const ts1 = new Date(2026, 5, 11, 14, 0, 0).getTime();
+			const targetFile = new MockTFile('Ch1.md', 'Book/Ch1.md') as unknown as TFile;
+			const files = new Map<string, { file: TFile; content: string }>([
+				['Book/Ch1.md', { file: targetFile, content: 'initial disk' }]
+			]);
+			const snapshots = new Map<number, { key: number; path: string; ts: number; data: string }>([
+				[1, { key: 1, path: 'Book/Ch1.md', ts: ts1, data: 'snapshot v1' }]
+			]);
+			const env = createReplayTestEnv({ files, snapshots });
+			const mgr = new ChapterSnapshotManager(env.app, env.nativeSvc);
+			await mgr.openComparison({
+				file: targetFile,
+				chapterPath: 'Book/Ch1.md',
+				chapterTitle: 'Ch1',
+				ownerDocument: env.ownerDoc
+			});
+			const panel = mgr.getPanel(env.ownerDoc)! as unknown as {
+				enterReplayMode(): Promise<void>;
+				replayRestoreBtnEl: { onclick: (() => void) | null };
+				replayExportBtnEl: { onclick: (() => void) | null };
+			};
+			await panel.enterReplayMode();
+
+			// Case A: disk content changes during saveSnapshot -> vault.process rejects without overwrite
+			vi.mocked(env.nativeSvc.saveSnapshot).mockImplementationOnce(async () => {
+				files.get('Book/Ch1.md')!.content = 'concurrent edit';
+				return { provider: 'file-recovery', deviceId: 'dev-1', dbName: 'vault-backup', key: 99, path: 'Book/Ch1.md', ts: Date.now(), digest: 'c'.repeat(64) };
+			});
+			panel.replayRestoreBtnEl.onclick?.();
+			clickConfirmOnLatestModal();
+			await new Promise(r => globalThis.setTimeout(r, 0));
+			expect(files.get('Book/Ch1.md')!.content).toBe('concurrent edit');
+
+			// Case B: scope becomes stale during readSnapshotByKey -> export & restore abort
+			vi.mocked(env.nativeSvc.readSnapshotByKey).mockImplementationOnce(async () => {
+				env.scopeState.deviceId = 'other-device';
+				return 'snapshot v1';
+			});
+			panel.replayExportBtnEl.onclick?.();
+			await new Promise(r => globalThis.setTimeout(r, 0));
+			expect(env.app.vault.create).not.toHaveBeenCalled();
+
+			await mgr.destroy();
+		});
+
+		it.each(['editor', 'rename', 'delete', 'replacement', 'scope', 'rebind', 'close', 'shutdown', 'process-edit', 'process-scope'] as const)(
+			'aborts restore safely when %s changes during an asynchronous operation', async (change) => {
+				const targetFile = new MockTFile('Draft.md', 'Book/Draft.md') as unknown as TFile;
+				const files = new Map([['Book/Draft.md', { file: targetFile, content: 'current draft' }]]);
+				const snapshots = new Map([[1, { key: 1, path: 'Book/Draft.md', ts: 1000, data: 'historical draft' }]]);
+				const env = createReplayTestEnv({ files, snapshots });
+				const mgr = new ChapterSnapshotManager(env.app, env.nativeSvc);
+				await mgr.openComparison({ file: targetFile, ownerDocument: env.ownerDoc });
+				const panel = mgr.getPanel(env.ownerDoc)!;
+				await panel.enterReplayMode();
+				let finishBackup!: () => void;
+				const backup = new Promise<void>(resolve => { finishBackup = resolve; });
+				const saveSnapshot = vi.mocked(env.nativeSvc.saveSnapshot);
+				const originalSave = saveSnapshot.getMockImplementation()!;
+				saveSnapshot.mockImplementation(async (...args) => { await backup; return originalSave(...args); });
+				const action = (panel as unknown as { triggerReplayAction(kind: 'restore'): Promise<void> }).triggerReplayAction('restore');
+				clickConfirmOnLatestModal();
+				await new Promise(resolve => globalThis.setTimeout(resolve, 0));
+				expect(saveSnapshot).toHaveBeenCalledWith('Book/Draft.md', 'current draft');
+				let shutdown: Promise<void> | undefined;
+				let drained = false;
+				if (change === 'editor') {
+					const view = new MockMarkdownView();
+					view.file = targetFile;
+					view.editor = { getValue: () => 'new unsaved edit' };
+					env.views.push(view);
+				} else if (change === 'rename') {
+					targetFile.path = 'Book/Moved.md';
+					files.delete('Book/Draft.md');
+					files.set(targetFile.path, { file: targetFile, content: 'current draft' });
+					env.emitVault('rename', targetFile, 'Book/Draft.md');
+				} else if (change === 'delete') {
+					files.delete('Book/Draft.md');
+					env.emitVault('delete', targetFile);
+				} else if (change === 'replacement') {
+					files.set('Book/Draft.md', { file: new MockTFile('Draft.md', 'Book/Draft.md') as unknown as TFile, content: 'replacement' });
+				} else if (change === 'scope') {
+					env.scopeState.dbName = 'different-backup-store';
+				} else if (change === 'rebind') {
+					await panel.rebindChapter(targetFile, targetFile.path, 'Draft');
+				} else if (change === 'close') {
+					panel.destroy();
+				} else if (change === 'shutdown') {
+					shutdown = mgr.destroy().then(() => { drained = true; });
+					await Promise.resolve();
+					expect(drained).toBe(false);
+				} else {
+					const process = vi.mocked(env.app.vault.process);
+					const originalProcess = process.getMockImplementation()!;
+					process.mockImplementation(async (...args) => {
+						if (change === 'process-edit') files.get('Book/Draft.md')!.content = 'external edit';
+						else env.scopeState.dbName = 'different-backup-store';
+						return originalProcess(...args);
+					});
+				}
+				finishBackup();
+				await action;
+				await shutdown;
+				for (const entry of files.values()) expect(entry.content).not.toBe('historical draft');
+				expect(env.app.vault.create).not.toHaveBeenCalled();
+				if (change === 'shutdown') expect(drained).toBe(true);
+				await mgr.destroy();
+			}
+		);
+
+		it('recreates deleted original at tracked last path only when unoccupied, and blocks same-path replacement', async () => {
+			const ts1 = new Date(2026, 6, 1, 9, 0, 0).getTime();
+			const targetFile = new MockTFile('Ch1.md', 'Book/Ch1.md') as unknown as TFile;
+			const files = new Map<string, { file: TFile; content: string }>([
+				['Book/Ch1.md', { file: targetFile, content: 'live' }]
+			]);
+			const snapshots = new Map<number, { key: number; path: string; ts: number; data: string }>([
+				[1, { key: 1, path: 'Book/Ch1.md', ts: ts1, data: 'recovered text' }]
+			]);
+			const env = createReplayTestEnv({ files, snapshots });
+			const mgr = new ChapterSnapshotManager(env.app, env.nativeSvc);
+			await mgr.openComparison({
+				file: targetFile,
+				chapterPath: 'Book/Ch1.md',
+				chapterTitle: 'Ch1',
+				ownerDocument: env.ownerDoc
+			});
+			const panel = mgr.getPanel(env.ownerDoc)! as unknown as {
+				enterReplayMode(): Promise<void>;
+				replayRestoreBtnEl: { disabled: boolean; onclick: (() => void) | null };
+				replayExportBtnEl: { disabled: boolean; onclick: (() => void) | null };
+			};
+			await panel.enterReplayMode();
+
+			// Rename then delete while panel open -> tracked last path becomes Book/Ch1_moved.md
+			targetFile.path = 'Book/Ch1_moved.md';
+			targetFile.name = 'Ch1_moved.md';
+			targetFile.basename = 'Ch1_moved';
+			files.delete('Book/Ch1.md');
+			files.set('Book/Ch1_moved.md', { file: targetFile, content: 'live' });
+			env.emitVault('rename', targetFile, 'Book/Ch1.md');
+
+			files.delete('Book/Ch1_moved.md');
+			env.emitVault('delete', targetFile);
+			panel.replayExportBtnEl.onclick?.();
+			await new Promise(r => globalThis.setTimeout(r, 0));
+			expect(files.get(`Book/${formatLocalTs(ts1)} Ch1_moved.md`)?.content).toBe('recovered text');
+
+			// Unrelated file replaces Book/Ch1_moved.md -> must block restore!
+			const replacement = new MockTFile('Ch1_moved.md', 'Book/Ch1_moved.md') as unknown as TFile;
+			files.set('Book/Ch1_moved.md', { file: replacement, content: 'unrelated novel chapter' });
+			panel.replayRestoreBtnEl.onclick?.();
+			await new Promise(r => globalThis.setTimeout(r, 0));
+			expect(mockOpenModals.length).toBe(0);
+			expect(files.get('Book/Ch1_moved.md')!.content).toBe('unrelated novel chapter');
+
+			// Remove replacement -> now unoccupied -> restore recreates at Book/Ch1_moved.md
+			files.delete('Book/Ch1_moved.md');
+			panel.replayRestoreBtnEl.onclick?.();
+			clickConfirmOnLatestModal();
+			await new Promise(r => globalThis.setTimeout(r, 0));
+			expect(env.app.vault.create).toHaveBeenCalledWith('Book/Ch1_moved.md', 'recovered text');
+			expect(files.get('Book/Ch1_moved.md')?.content).toBe('recovered text');
+			expect((panel as unknown as { chapterFile: TFile | null }).chapterFile).toBe(files.get('Book/Ch1_moved.md')?.file);
+
+			await mgr.destroy();
+		});
+
+		it('disables export and restore during playback and rejects action events until paused', async () => {
+			const file = new MockTFile('Draft.md', 'Book/Draft.md') as unknown as TFile;
+			const meta = { key: 1, path: file.path, ts: 1000 };
+			const env = createReplayTestEnv({
+				files: new Map([[file.path, { file, content: 'current draft' }]]),
+				snapshots: new Map([
+					[1, { ...meta, data: 'historical draft' }],
+					[2, { ...meta, key: 2, ts: 2000, data: 'later draft' }]
+				])
+			});
+			const exportAction = vi.fn(async () => {});
+			const restoreAction = vi.fn(async () => {});
+			const panel = new ChapterSnapshotPanel({
+				app: env.app, nativeSnapshotService: env.nativeSvc, ownerDocument: env.ownerDoc,
+				chapterFile: file, chapterPath: file.path, chapterTitle: file.basename,
+				onClose: vi.fn(), onExportReplaySnapshot: exportAction, onRestoreReplaySnapshot: restoreAction
+			});
+			await panel.readyPromise;
+			await panel.enterReplayMode();
+			const internal = panel as unknown as {
+				onReplayStateChange(state: ReplayState): void;
+				triggerReplayAction(kind: 'export' | 'restore'): Promise<void>;
+				replayExportBtnEl: { disabled: boolean };
+				replayRestoreBtnEl: { disabled: boolean };
+			};
+			const state: ReplayState = { isPlaying: true, currentIndex: 0, total: 2, currentMeta: meta, speed: 1, error: null };
+			internal.onReplayStateChange(state);
+			expect.soft(internal.replayExportBtnEl.disabled).toBe(true);
+			expect.soft(internal.replayRestoreBtnEl.disabled).toBe(true);
+			await internal.triggerReplayAction('export');
+			await internal.triggerReplayAction('restore');
+			expect.soft(exportAction).not.toHaveBeenCalled();
+			expect.soft(restoreAction).not.toHaveBeenCalled();
+			exportAction.mockClear();
+			restoreAction.mockClear();
+			internal.onReplayStateChange({ ...state, isPlaying: false });
+			expect(internal.replayExportBtnEl.disabled).toBe(false);
+			expect(internal.replayRestoreBtnEl.disabled).toBe(false);
+			await internal.triggerReplayAction('export');
+			await internal.triggerReplayAction('restore');
+			expect(exportAction).toHaveBeenCalledTimes(1);
+			expect(restoreAction).toHaveBeenCalledTimes(1);
+			panel.destroy();
+		});
+
+		it('cancels pending modal on rebind/destroy, ignores duplicate clicks, and disables actions on pending frames', async () => {
+			const ts1 = new Date(2026, 6, 2, 10, 0, 0).getTime();
+			const ts2 = new Date(2026, 6, 2, 10, 5, 0).getTime();
+			const targetFile = new MockTFile('Ch1.md', 'Book/Ch1.md') as unknown as TFile;
+			const files = new Map<string, { file: TFile; content: string }>([
+				['Book/Ch1.md', { file: targetFile, content: 'live' }]
+			]);
+			const snapshots = new Map<number, { key: number; path: string; ts: number; data: string }>([
+				[1, { key: 1, path: 'Book/Ch1.md', ts: ts1, data: 'v1' }],
+				[2, { key: 2, path: 'Book/Ch1.md', ts: ts2, data: 'v2' }]
+			]);
+			const env = createReplayTestEnv({ files, snapshots });
+			const mgr = new ChapterSnapshotManager(env.app, env.nativeSvc);
+			await mgr.openComparison({
+				file: targetFile,
+				chapterPath: 'Book/Ch1.md',
+				chapterTitle: 'Ch1',
+				ownerDocument: env.ownerDoc
+			});
+			const panel = mgr.getPanel(env.ownerDoc)! as unknown as {
+				enterReplayMode(): Promise<void>;
+				onReplayStateChange(state: { isPlaying: boolean; currentIndex: number; total: number; currentMeta: { key: number; path: string; ts: number } | null; speed: 1 | 3 | 5; error: string | null }): void;
+				replayExportBtnEl: { disabled: boolean; onclick: (() => void) | null };
+				replayRestoreBtnEl: { disabled: boolean; onclick: (() => void) | null };
+				replayPlayBtnEl: { disabled: boolean };
+				replayNextBtnEl: { disabled: boolean };
+				replayScrubberEl: { disabled: boolean };
+				replaySpeedBtns: Array<{ disabled: boolean }>;
+			};
+			await panel.enterReplayMode();
+
+			// State targeting another frame (index 1 while index 0 is committed) disables actions
+			panel.onReplayStateChange({
+				isPlaying: false,
+				currentIndex: 1,
+				total: 2,
+				currentMeta: { key: 2, path: 'Book/Ch1.md', ts: ts2 },
+				speed: 1,
+				error: null
+			});
+			expect(panel.replayExportBtnEl.disabled).toBe(true);
+			expect(panel.replayRestoreBtnEl.disabled).toBe(true);
+
+			// Restore state to committed frame 0
+			panel.onReplayStateChange({
+				isPlaying: false,
+				currentIndex: 0,
+				total: 2,
+				currentMeta: { key: 1, path: 'Book/Ch1.md', ts: ts1 },
+				speed: 1,
+				error: null
+			});
+			expect(panel.replayExportBtnEl.disabled).toBe(false);
+			expect(panel.replayRestoreBtnEl.disabled).toBe(false);
+
+			// Open restore confirmation -> locks controls, ignores duplicate click
+			panel.replayRestoreBtnEl.onclick?.();
+			expect(mockOpenModals.length).toBe(1);
+			expect(panel.replayPlayBtnEl.disabled).toBe(true);
+			expect(panel.replayNextBtnEl.disabled).toBe(true);
+			expect(panel.replayScrubberEl.disabled).toBe(true);
+			expect(panel.replaySpeedBtns.every(b => b.disabled)).toBe(true);
+			panel.replayRestoreBtnEl.onclick?.();
+			panel.replayExportBtnEl.onclick?.();
+			expect(mockOpenModals.length).toBe(1);
+
+			await mgr.openComparison({ file: targetFile, ownerDocument: env.ownerDoc });
+			expect(mockOpenModals.length).toBe(0);
+			expect(env.app.vault.process).not.toHaveBeenCalled();
+			await panel.enterReplayMode();
+			panel.replayRestoreBtnEl.onclick?.();
+			expect(mockOpenModals.length).toBe(1);
+
+			// Destroy manager closes pending modal without writing
+			await mgr.destroy();
+			expect(mockOpenModals.length).toBe(0);
+			expect(env.app.vault.process).not.toHaveBeenCalled();
+		});
+	});
 });

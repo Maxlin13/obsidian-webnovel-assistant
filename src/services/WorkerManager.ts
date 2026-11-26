@@ -1,5 +1,6 @@
+import { showPluginNotice } from './PluginNoticeService';
 import { Logger } from '../utils/Logger';
-import { Notice } from 'obsidian';
+import { TFile, type TAbstractFile } from 'obsidian';
 import type { WebNovelAssistantPlugin } from '../types/plugin';
 import { t } from '../i18n';
 import { isMobile } from '../utils/platform';
@@ -19,6 +20,8 @@ export class WorkerManager {
 	private backgroundStartTime: number | null = null;
 	private visibilityDocument: Document | null = null;
 	private lastTickDate: string | null = null;
+	private currentScopeFile: TFile | null = null;
+	private isCurrentDocumentInWorkspace: boolean = false;
 
 	private visibilityHandler = () => this.handleVisibilityChange();
 
@@ -26,12 +29,25 @@ export class WorkerManager {
 		this.plugin = plugin;
 	}
 
+	private isMobileImmersiveActive(): boolean {
+		const imm = this.plugin.immersiveModeManager;
+		return imm?.isMobileDataIsolationActive() ?? false;
+	}
+
+	private resolveScopedFile(fallback: TFile | null): TFile | null {
+		if (this.isMobileImmersiveActive()) {
+			const imm = this.plugin.immersiveModeManager;
+			return imm?.getDataScopedMainFile() ?? null;
+		}
+		return fallback;
+	}
+
 	/**
 	 * 初始化并启动 Worker
 	 */
 	public setup(): void {
 		if (this.restartAttempts >= this.MAX_RESTARTS) {
-			new Notice(t('notice.worker-max-restarts'), 8000);
+			showPluginNotice(t('notice.worker-max-restarts'), 8000);
 			Logger.error('[WorkerManager] Worker 达到最大重启次数，已停止尝试');
 			return;
 		}
@@ -40,6 +56,16 @@ export class WorkerManager {
 			this.visibilityDocument?.removeEventListener('visibilitychange', this.visibilityHandler);
 			this.visibilityDocument = this.plugin.app?.workspace?.containerEl?.ownerDocument ?? activeDocument;
 			this.visibilityDocument.addEventListener('visibilitychange', this.visibilityHandler);
+		}
+
+		const activeFile = this.resolveScopedFile(this.plugin.app.workspace.getActiveFile());
+		if (activeFile) {
+			this.currentScopeFile = activeFile;
+			this.isCurrentDocumentInWorkspace = this.plugin.cacheManager.isFileInWorkspace(activeFile);
+		} else if (this.currentScopeFile && !this.isMobileImmersiveActive()) {
+			this.isCurrentDocumentInWorkspace = this.plugin.cacheManager.isFileInWorkspace(this.currentScopeFile);
+		} else {
+			this.isCurrentDocumentInWorkspace = false;
 		}
 
 		const workerCode = `
@@ -89,8 +115,110 @@ export class WorkerManager {
 		if (msg === 'start') {
 			this.backgroundStartTime = null;
 			this.lastTickDate = window.moment().format('YYYY-MM-DD');
+			this.reevaluateScope();
 		}
 		this.worker?.postMessage(msg);
+	}
+
+	/**
+	 * 重新评估当前文档的工作区归属范围（用于设置变更或当前文件重命名等场景）
+	 */
+	public reevaluateScope(): void {
+		if (this.isMobileImmersiveActive()) {
+			const imm = this.plugin.immersiveModeManager;
+			const mainFile = imm?.getDataScopedMainFile() ?? null;
+			this.currentScopeFile = mainFile;
+		} else if (!this.currentScopeFile) {
+			const activeFile = this.plugin.app.workspace.getActiveFile();
+			if (activeFile) {
+				this.currentScopeFile = activeFile;
+			}
+		}
+		if (this.currentScopeFile) {
+			const newScope = this.plugin.cacheManager.isFileInWorkspace(this.currentScopeFile);
+			const hasScopeChanged = this.isCurrentDocumentInWorkspace !== newScope;
+			if (this.plugin.isTracking && hasScopeChanged) {
+				const now = Date.now();
+				this.accumulateElapsedTime(now);
+			}
+			this.isCurrentDocumentInWorkspace = newScope;
+		} else {
+			this.isCurrentDocumentInWorkspace = false;
+		}
+	}
+
+	/**
+	 * 处理活动文档切换：
+	 * 1. 侧边栏/工作台/Modal 无文件时保留最近文档的作用域
+	 * 2. 捕获 Worker tick 之间的快速切入/切出，按旧作用域结算过渡段耗时
+	 * 3. 工作区内部文档间切换不重置/刷新打字活动时间戳
+	 */
+	public handleActiveFileChange(file: TFile | null): void {
+		const imm = this.plugin.immersiveModeManager;
+		const targetFile = this.isMobileImmersiveActive()
+			? (imm?.getDataScopedMainFile() ?? null)
+			: file;
+		if (!targetFile) {
+			return;
+		}
+
+		const newScope = this.plugin.cacheManager.isFileInWorkspace(targetFile);
+		const hasScopeChanged = this.currentScopeFile !== targetFile && this.isCurrentDocumentInWorkspace !== newScope;
+
+		if (this.plugin.isTracking && hasScopeChanged) {
+			const now = Date.now();
+			this.accumulateElapsedTime(now);
+		}
+
+		this.currentScopeFile = targetFile;
+		this.isCurrentDocumentInWorkspace = newScope;
+	}
+
+	/**
+	 * 处理编辑器变动事件：
+	 * 仅当正在编辑的文件为当前活动文件且位于工作区时才刷新用户活动时间戳；
+	 * 工作区外的输入以及后台非活动文档的输入绝不刷新工作区内专注所用的活动时间戳。
+	 */
+	public handleEditorChange(file?: TFile | null, origin?: { editor?: unknown; info?: unknown }): void {
+		if (this.isMobileImmersiveActive()) {
+			const imm = this.plugin.immersiveModeManager;
+			if (origin !== undefined) {
+				if (!imm?.isMainEditorOrigin?.(origin.info, origin.editor)) {
+					return;
+				}
+			}
+			const mainFile = imm?.getDataScopedMainFile() ?? null;
+			if (!mainFile) return;
+			if (file && file !== mainFile && file.path !== mainFile.path) {
+				return;
+			}
+			if (this.plugin.cacheManager.isFileInWorkspace(mainFile)) {
+				this.plugin.lastEditTime = Date.now();
+			}
+			return;
+		}
+
+		const activeFile = this.plugin.app.workspace.getActiveFile() ?? this.currentScopeFile;
+		if (file && activeFile && file !== activeFile && file.path !== activeFile.path) {
+			return;
+		}
+
+		const targetFile = file ?? activeFile;
+		if (targetFile && this.plugin.cacheManager.isFileInWorkspace(targetFile)) {
+			this.plugin.lastEditTime = Date.now();
+		}
+	}
+
+	/**
+	 * 当文件或包含当前文件的文件夹重命名时，重新评估工作区归属（无需全库扫描）
+	 */
+	public handleFileRename(file: TAbstractFile, oldPath: string): void {
+		if (file instanceof TFile && (this.currentScopeFile === file || this.currentScopeFile?.path === oldPath)) {
+			this.currentScopeFile = file;
+		}
+		if (this.currentScopeFile) {
+			this.reevaluateScope();
+		}
 	}
 
 	/**
@@ -123,6 +251,8 @@ export class WorkerManager {
 	 */
 	public destroy(): void {
 		this.terminate();
+		this.currentScopeFile = null;
+		this.isCurrentDocumentInWorkspace = false;
 	}
 
 	/**
@@ -150,6 +280,7 @@ export class WorkerManager {
 			// 注意：不要重置 lastTickTime！
 			// 让 handleMessage 通过 delta > 2000 分支正确地将后台时间一次性计入摸鱼
 			this.plugin.mobileFloatingStats?.updateTimerUI();
+			this.plugin.immersiveModeManager?.refreshMobileTopBarTimer?.();
 			this.plugin.refreshStatusViews(false);
 		}
 	}
@@ -173,17 +304,22 @@ export class WorkerManager {
 			}
 			
 			if (this.restartAttempts < this.MAX_RESTARTS) {
-				new Notice(t('notice.worker-restarted'), 5000);
+				showPluginNotice(t('notice.worker-restarted'), 5000);
 			}
 		}, 5000);
 	}
 
-	private handleMessage(): void {
+	/**
+	 * 计算并结算从上一个时间点到当前时间点的耗时
+	 */
+	private accumulateElapsedTime(now: number): void {
 		if (!this.plugin.isTracking) return;
-		
-		const now = Date.now();
-		if (!this.plugin.lastTickTime) this.plugin.lastTickTime = now;
+		if (!this.plugin.lastTickTime) {
+			this.plugin.lastTickTime = now;
+			return;
+		}
 		const delta = now - this.plugin.lastTickTime;
+		if (delta <= 0) return;
 		this.plugin.lastTickTime = now;
 
 		const visibilityDocument = this.visibilityDocument;
@@ -201,7 +337,7 @@ export class WorkerManager {
 			this.plugin.slackMs += delta;
 			this.plugin.historyManager.addSlackTime(today, delta);
 			this.plugin.historyManager.addHourlySlackTime(today, hour, delta);
-		} else if (isAppFocused && isTypingActive) {
+		} else if (this.isCurrentDocumentInWorkspace && isAppFocused && isTypingActive) {
 			this.plugin.focusMs += delta;
 			this.plugin.historyManager.addFocusTime(today, delta);
 			this.plugin.historyManager.addHourlyFocusTime(today, hour, delta);
@@ -210,6 +346,13 @@ export class WorkerManager {
 			this.plugin.historyManager.addSlackTime(today, delta);
 			this.plugin.historyManager.addHourlySlackTime(today, hour, delta);
 		}
+	}
+
+	private handleMessage(): void {
+		if (!this.plugin.isTracking) return;
+
+		const now = Date.now();
+		this.accumulateElapsedTime(now);
 		
 		// 调度保存
 		this.plugin.adaptiveDebounceManager.debounceFixed('save-history-worker', () => {
@@ -219,12 +362,16 @@ export class WorkerManager {
 		}, 60000);
 		
 		this.plugin.mobileFloatingStats?.updateTimerUI();
+		this.plugin.immersiveModeManager?.refreshMobileTopBarTimer?.();
 
+		const today = window.moment().format('YYYY-MM-DD');
 		const isNewDay = this.lastTickDate !== null && this.lastTickDate !== today;
 		this.lastTickDate = today;
 
 		if (isNewDay) {
 			this.plugin.refreshStatusViews(true);
+			if (this.isMobileImmersiveActive()) this.plugin.immersiveModeManager.refreshMobileTopBar();
+			else this.plugin.mobileFloatingStats?.update();
 		} else {
 			this.plugin.refreshStatusTimers();
 		}

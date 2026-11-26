@@ -1,5 +1,6 @@
+import { showPluginNotice } from '../../services/PluginNoticeService';
 import type { App, TFile } from 'obsidian';
-import { Menu, Notice, setIcon } from 'obsidian';
+import { Menu, setIcon } from 'obsidian';
 import { t } from '../../i18n';
 import { CORKBOARD_STATUS_MAP, getCorkboardStatusKeys, getCorkboardStatusText } from '../../i18n/data-keys';
 import type { ParsedForeshadowingEntry } from '../../types/foreshadowing';
@@ -90,7 +91,6 @@ export class ChapterCard {
 
 		const statusEl = cardHeader.createDiv('wn-corkboard-card-status');
 		statusEl.setText(getCorkboardStatusText(status));
-		statusEl.setCssProps({ cursor: 'pointer' });
 		statusEl.title = t('corkboard.click-to-change-status');
 
 		statusEl.onclick = (evt: MouseEvent) => {
@@ -105,7 +105,7 @@ export class ChapterCard {
 							try {
 								if (onSaveStateChange) onSaveStateChange(true);
 								if (!plugin.writingJourneyService?.changeChapterStatus) {
-									new Notice(t('corkboard.status-update-failed'));
+									showPluginNotice(t('corkboard.status-update-failed'));
 									return;
 								}
 								const res = await plugin.writingJourneyService.changeChapterStatus({
@@ -114,23 +114,23 @@ export class ChapterCard {
 									bookPath: currentBookPath
 								});
 								if (!res.success) {
-									new Notice(t('corkboard.status-update-failed'));
+									showPluginNotice(t('corkboard.status-update-failed'));
 									return;
 								}
 								if (res.changed) {
 									status = s;
 									statusEl.setText(getCorkboardStatusText(s));
-									new Notice(t('corkboard.status-updated', { status: getCorkboardStatusText(s) }));
+									showPluginNotice(t('corkboard.status-updated', { status: getCorkboardStatusText(s) }));
 									if (res.snapshotError) {
-										new Notice(t('snapshot.notice-unavailable'));
+										showPluginNotice(t('snapshot.notice-unavailable'));
 									}
 									if (res.journeyError) {
-										new Notice(t('snapshot.journey-save-failed'));
+										showPluginNotice(t('snapshot.journey-save-failed'));
 									}
 								}
 							} catch (err) {
 								console.error(err);
-								new Notice(t('corkboard.status-update-failed'));
+								showPluginNotice(t('corkboard.status-update-failed'));
 							} finally {
 								window.setTimeout(() => {
 									if (onSaveStateChange) onSaveStateChange(false);
@@ -325,10 +325,10 @@ export class ChapterCard {
 						// 默认使用 synopsis 字段
 						(fm as Record<string, unknown>)['synopsis'] = newValue;
 					});
-					new Notice(t('common.synopsis-saved', { name: file.basename }));
+					showPluginNotice(t('common.synopsis-saved', { name: file.basename }));
 				} catch (err) {
 					console.error(err);
-					new Notice(t('corkboard.synopsis-save-failed'));
+					showPluginNotice(t('corkboard.synopsis-save-failed'));
 				} finally {
 					window.setTimeout(() => {
 						if (onSaveStateChange) onSaveStateChange(false);
@@ -372,19 +372,6 @@ export class ChapterCard {
 		});
 		input.value = file.basename;
 
-		// 继承样式
-		input.setCssProps({
-			border: 'none',
-			background: 'transparent',
-			outline: 'none',
-			fontWeight: '600',
-			fontSize: '1.05em',
-			color: 'var(--text-normal)',
-			padding: '0',
-			width: '100%',
-			minWidth: '50px'
-		});
-
 		// 自动聚焦并全选
 		input.focus();
 		input.select();
@@ -406,7 +393,7 @@ export class ChapterCard {
 			// 检查非法字符
 			const illegalChars = /[\\/:*?"<>|]/g;
 			if (illegalChars.test(newTitle)) {
-				new Notice(t('corkboard.rename-failed'));
+				showPluginNotice(t('corkboard.rename-failed'));
 				input.remove();
 				titleEl.show();
 				editIcon.show();
@@ -419,7 +406,7 @@ export class ChapterCard {
 			// 检查是否存在同名文件
 			const existFile = app.vault.getAbstractFileByPath(targetPath);
 			if (existFile) {
-				new Notice(t('corkboard.rename-failed'));
+				showPluginNotice(t('corkboard.rename-failed'));
 				input.remove();
 				titleEl.show();
 				editIcon.show();
@@ -427,7 +414,6 @@ export class ChapterCard {
 			}
 
 			input.disabled = true; // 锁定状态，模拟 loading
-			input.setCssProps({ opacity: '0.6', cursor: 'not-allowed' });
 
 			try {
 				if (onSaveStateChange) onSaveStateChange(true);
@@ -435,10 +421,10 @@ export class ChapterCard {
 
 				// 成功后更新 DOM
 				titleEl.setText(newTitle);
-				new Notice(t('corkboard.rename-success'));
+				showPluginNotice(t('corkboard.rename-success'));
 			} catch (err) {
 				console.error("[ChapterCard] rename failed:", err);
-				new Notice(t('corkboard.rename-failed'));
+				showPluginNotice(t('corkboard.rename-failed'));
 			} finally {
 				input.remove();
 				titleEl.show();
