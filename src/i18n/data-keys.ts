@@ -137,6 +137,8 @@ const TIMELINE_LABELS = {
 	},
 	'es': {
 		type: 'Tipo',
+		timePending: 'Hora por definir',
+		pendingSection: 'Eventos pendientes',
 	},
 } as const;
 
